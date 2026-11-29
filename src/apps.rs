@@ -109,7 +109,7 @@ fn run_capture(cmd: &[String], timeout: f64) -> Result<String> {
 }
 
 /// Python `shlex.quote`.
-fn py_shlex_quote(s: &str) -> String {
+pub(crate) fn py_shlex_quote(s: &str) -> String {
     if s.is_empty() {
         return "''".to_string();
     }

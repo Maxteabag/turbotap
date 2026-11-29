@@ -517,31 +517,70 @@ pub fn no_url_error() -> Error {
 /// echoes the command line in errors (it may embed a secret) and discards the
 /// command's stderr instead of passing it through to the caller's output.
 pub fn check_output(cmd: &str) -> Result<String> {
+    check_output_bounded(cmd, None)
+}
+
+/// [`check_output`] that kills the helper and fails once `timeout` seconds pass.
+pub fn check_output_bounded(cmd: &str, timeout: Option<f64>) -> Result<String> {
+    use std::io::Read;
+    use std::os::unix::process::ExitStatusExt;
     let parts = shlex::split(cmd).ok_or_else(|| Error::value("cannot parse the credential command (unbalanced quotes?)"))?;
     let Some((prog, args)) = parts.split_first() else {
         return Err(Error::value("empty command"));
     };
     // Never name the helper in errors: its path or arguments may embed the secret.
-    let out = std::process::Command::new(prog)
+    let mut child = std::process::Command::new(prog)
         .args(args)
         .env_remove(crate::redaction::KEY_ENV)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .output()
+        .spawn()
         .map_err(|e| Error::runtime(format!("credential helper could not be started ({:?})", e.kind())))?;
-    if !out.status.success() {
-        use std::os::unix::process::ExitStatusExt;
-        return Err(Error::runtime(match (out.status.code(), out.status.signal()) {
+    let mut stdout = child.stdout.take();
+    let reader = crate::clock::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(s) = stdout.as_mut() {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let status = match timeout {
+        None => child.wait().map_err(|e| Error::runtime(format!("credential helper failed ({:?})", e.kind())))?,
+        Some(t) => {
+            let deadline = crate::clock::real_now() + t;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => break st,
+                    Ok(None) if crate::clock::real_now() < deadline => crate::clock::real_sleep(0.02),
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(Error::timeout(format!("credential helper timed out after {t:.0} s")));
+                    }
+                }
+            }
+        }
+    };
+    let out = reader.join().unwrap_or_default();
+    if !status.success() {
+        return Err(Error::runtime(match (status.code(), status.signal()) {
             (Some(code), _) => format!("credential helper failed (exit {code})"),
             (None, Some(sig)) => format!("credential helper was terminated (signal {sig})"),
             _ => "credential helper failed".to_string(),
         }));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// The lock-screen passcode from `WDA_PASSCODE` or `WDA_PASSCODE_CMD` / config
 /// `passcode_cmd`. Never logged or echoed.
 pub fn get_passcode() -> Result<String> {
+    get_passcode_bounded(None)
+}
+
+/// [`get_passcode`] with a time limit on `passcode_cmd` / `WDA_PASSCODE_CMD`.
+pub fn get_passcode_bounded(timeout: Option<f64>) -> Result<String> {
     let direct = env("WDA_PASSCODE").unwrap_or_default();
     let direct = direct.trim();
     if !direct.is_empty() {
@@ -557,7 +596,7 @@ pub fn get_passcode() -> Result<String> {
             cfg.path.display()
         )));
     }
-    Ok(check_output(&cmd)?.trim().to_string())
+    Ok(check_output_bounded(&cmd, timeout)?.trim().to_string())
 }
 
 /// Optional keys/sec override from `TURBOTAP_TYPING_FREQ` (None keeps WDA's pace).

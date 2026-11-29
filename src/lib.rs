@@ -20,6 +20,7 @@
 //! - [`flow`]    the multi-step `Flow` engine and every flow verb
 //! - [`daemon`]  warm local daemon (`turbotap daemon start|stop|status`)
 //! - [`deploy`] / [`skills`]  embedded WDA patch + deploy script, agent skills
+//! - [`pmd`]     `bootstrap` / `recover` over pymobiledevice3 (HID unlock, DVT runner launch), `--input`
 //! - [`cli`]     argument parsing and subcommands
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
@@ -36,6 +37,7 @@ pub mod image;
 pub mod json;
 pub mod ocr;
 pub mod out;
+pub mod pmd;
 mod redaction;
 pub mod skills;
 pub mod stop;

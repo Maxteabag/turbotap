@@ -54,8 +54,8 @@ pub fn run_cli(argv: &[String]) -> i32 {
 }
 
 /// Subcommands that always run in the calling process (never in the daemon).
-pub const DAEMON_LOCAL_CMDS: &[&str] = &["daemon", "install-skill", "deploy"];
-const GLOBAL_VALUE_OPTS: &[&str] = &["--url", "--device", "--udid", "--allow-app"];
+pub const DAEMON_LOCAL_CMDS: &[&str] = &["daemon", "install-skill", "deploy", "bootstrap", "recover"];
+const GLOBAL_VALUE_OPTS: &[&str] = &["--url", "--device", "--udid", "--allow-app", "--input"];
 
 /// `(subcommand, --daemon seen, --no-daemon seen, other option seen)` from the
 /// global options before the subcommand.
@@ -198,6 +198,22 @@ pub fn build_command() -> Command {
             "run through the warm local daemon when it is running (or TURBOTAP_DAEMON=1); falls back to this process otherwise",
         ))
         .arg(flag("no-daemon", "never use the daemon, even with TURBOTAP_DAEMON=1"))
+        .arg(
+            Arg::new("input")
+                .long("input")
+                .value_name("BACKEND")
+                .value_parser(crate::pmd::INPUT_BACKENDS)
+                .help("input backend: wda (default, or config 'input'), auto (same as wda for now), hid (Phase 2: refused; use bootstrap/recover)"),
+        )
+        .subcommand(pmd_command(
+            "bootstrap",
+            "when WDA is down: unlock over pymobiledevice3 HID, launch the WDA runner over DVT, approve the XCTest UI Automation sheet, then preflight",
+        )
+        .arg(flag("no-pmd", "do not use pymobiledevice3: restart WDA with the xcodebuild deploy script, then unlock over WDA")))
+        .subcommand(pmd_command(
+            "recover",
+            "relaunch the WDA runner over pymobiledevice3 DVT when xcodebuild/devicectl cannot reach the phone, approve the XCTest sheet, then preflight",
+        ))
         .subcommand(
             Command::new("preflight")
                 .about("session, lock state, foreground app, screen size, one small capture, and whether the phone is ready")
@@ -305,6 +321,20 @@ pub fn build_command() -> Command {
         )
 }
 
+/// `bootstrap` / `recover` (they also take `--device` after the subcommand).
+fn pmd_command(name: &'static str, about: &'static str) -> Command {
+    Command::new(name)
+        .about(about)
+        .arg(Arg::new("device").long("device").value_name("DEVICE").help("device key from ~/.config/turbotap/config.json (same as the global --device)"))
+        .arg(
+            Arg::new("ssh-host")
+                .long("ssh-host")
+                .value_name("HOST")
+                .help("host the iPhone is plugged into, where pymobiledevice3 runs (default pmd.ssh_host, else mac_host; 'local' runs it here)"),
+        )
+        .arg(flag("dry-run", "print the plan and the pymobiledevice3 commands; touch nothing"))
+}
+
 fn s<'a>(m: &'a ArgMatches, k: &str) -> Option<&'a str> {
     m.get_one::<String>(k).map(String::as_str)
 }
@@ -364,8 +394,16 @@ fn main_inner(argv: &[String]) -> Result<i32> {
         _ => {}
     }
     crate::config::reload();
+    // bootstrap/recover also accept --device after the subcommand.
+    let sub_device = sm.try_get_one::<String>("device").ok().flatten().map(String::as_str);
+    let device_arg = match (s(&m, "device"), sub_device) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(Error::value(format!("--device given twice with different values ({} and {})", json::py_repr_str(a), json::py_repr_str(b))))
+        }
+        (a, b) => a.or(b),
+    };
     // One resolution for endpoint, UDID, device key, allowlist and stop file.
-    let target = crate::config::resolve_target(s(&m, "url"), s(&m, "device"), s(&m, "udid"));
+    let target = crate::config::resolve_target(s(&m, "url"), device_arg, s(&m, "udid"));
     if crate::stop::STOP_CMDS.contains(&cmd) {
         // Before anything touches WDA, the Mac or the phone: an unresolvable device
         // means its stop file is unknown too.
@@ -379,6 +417,8 @@ fn main_inner(argv: &[String]) -> Result<i32> {
             return Ok(crate::stop::STOP_EXIT);
         }
     }
+    let input = crate::pmd::resolve_input(s(&m, "input"), &crate::config::current().raw, target.dev_key.as_deref())?;
+    crate::pmd::check_input_backend(input, cmd)?;
     crate::skills::sync_skills_if_stale();
     let url = target.url.clone().ok_or_else(crate::config::no_url_error)?;
     let allowed = match target.identity_error.as_ref() {
@@ -423,6 +463,25 @@ fn main_inner(argv: &[String]) -> Result<i32> {
             r?
         }
         "deploy" => crate::deploy::cmd_deploy(&mut client, b(sm, "no-build"))?,
+        "bootstrap" | "recover" => {
+            let mode = if cmd == "bootstrap" { crate::pmd::Mode::Bootstrap } else { crate::pmd::Mode::Recover };
+            let no_pmd = sm.try_get_one::<bool>("no-pmd").ok().flatten().copied().unwrap_or(false);
+            let settings = if no_pmd {
+                None
+            } else {
+                let cfg = crate::config::current();
+                let bundle_env = crate::config::env_nonempty("WDA_BUNDLE");
+                Some(crate::pmd::PmdSettings::resolve(
+                    &cfg.raw,
+                    target.dev_key.as_deref(),
+                    &target.udid,
+                    s(sm, "ssh-host"),
+                    &cfg.mac_host,
+                    bundle_env.as_deref(),
+                )?)
+            };
+            return crate::pmd::cmd_run(&mut client, mode, settings.as_ref(), b(sm, "dry-run"));
+        }
         "tap-ocr" => crate::flow::cmd_tap_ocr(client, s(sm, "text").unwrap_or(""))?,
         "flow" => {
             let steps: Vec<String> = sm.get_many::<String>("steps").map(|v| v.cloned().collect()).unwrap_or_default();

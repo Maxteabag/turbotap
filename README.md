@@ -117,6 +117,34 @@ turbotap flow open:Weather read
 
 Full walkthrough (finding your Team ID, trusting the dev cert, SSH signing keychains, multiple phones, troubleshooting) is in [docs/SETUP.md](docs/SETUP.md).
 
+### 4. If Xcode cannot see the iPhone (pymobiledevice3 bootstrap)
+
+When `xcodebuild`/`devicectl` cannot reach the phone, `bootstrap` can still get WDA running. It uses
+`pymobiledevice3` over SSH on `mac_host` (or `pmd.ssh_host`, or `--ssh-host local`) to unlock the phone over
+HID, launch the WDA runner over DVT, and type the XCTest "Enable UI Automation" passcode once. The passcode
+comes from `passcode_cmd` and is passed over stdin, never argv.
+
+```bash
+turbotap bootstrap            # unlock + launch WDA + approve the XCTest sheet + preflight
+turbotap recover              # relaunch WDA over DVT when it is down, then preflight
+turbotap bootstrap --dry-run  # print the plan and exact pymobiledevice3 commands, touch nothing
+```
+
+Optional `pmd` config (all fields have defaults):
+
+```json
+"pmd": {
+  "python": "python3",
+  "ssh_host": "mac",
+  "runner_bundle": "com.yourname.wda.xctrunner",
+  "launch_timeout_ms": 60000
+}
+```
+
+`--input wda|auto|hid` selects the input transport. `wda` is the default and `auto` currently means `wda`;
+`hid` is the Phase 2 action backend and is refused for normal commands until that lands. Use
+`bootstrap`/`recover` for the HID bootstrap path.
+
 ## Safety
 
 - **Kill switch (`stop_file`):** creating your configured `stop_file` (or `TURBOTAP_STOP_FILE`) stops every mutating command immediately with exit 6 — including mid-flow before the next input. Delete the file to resume.
