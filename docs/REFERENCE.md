@@ -12,6 +12,7 @@ Place global flags before the subcommand (`--allow-app` also works on `flow`, `t
 | `--url URL` | `WDA_URL` | WDA base URL (e.g. `http://192.168.1.50:8100`) |
 | `--udid UDID` | `WDA_UDID` | Target iPhone UDID |
 | `--allow-app BUNDLE` | `TURBOTAP_ALLOWED_APPS`, `allowed_apps` | Allow input in this bundle ID for one run (repeatable) |
+| `--input wda\|auto\|hid` | `input`, `devices.<key>.input`, `pmd.input` | Input transport; `wda` is default, `auto` is currently `wda`, `hid` is refused until the Phase 2 backend lands |
 | `--allow-url-scheme SCHEME` | — | Allow `url:` for this exact custom scheme alongside `--allow-app` |
 | `--daemon` / `--no-daemon` | `TURBOTAP_DAEMON=1` | Route through (or bypass) the warm local daemon |
 | `-V`, `--version` | — | Print the installed version |
@@ -24,6 +25,8 @@ Place global flags before the subcommand (`--allow-app` also works on `flow`, `t
 | `turbotap preflight [--stock] [--require-ready]` | Check session, lock state, foreground app, screen size, and one capture; `--require-ready` exits 1 if not ready |
 | `turbotap unlock` | Unlock the iPhone using `passcode_cmd` or `WDA_PASSCODE` (no-op if already unlocked) |
 | `turbotap deploy [--no-build]` | Clone/patch/build/start patched WebDriverAgent on `mac_host` over SSH (`--no-build` restarts the existing build) |
+| `turbotap bootstrap [--ssh-host HOST] [--no-pmd] [--dry-run]` | When WDA is down: unlock over pymobiledevice3 HID, launch the runner over DVT, approve the XCTest UI Automation passcode sheet, then preflight |
+| `turbotap recover [--ssh-host HOST] [--dry-run]` | Relaunch the WDA runner over pymobiledevice3 DVT when xcodebuild/devicectl cannot reach the phone, then preflight |
 | `turbotap ocr [--scale 1.5] [--y0 0] [--y1 N]` | Run local Tesseract OCR on the screen (or a vertical band) |
 | `turbotap vision-ocr [--mode accurate\|fast] [--scale 0.5]` | Run on-device Apple Vision OCR (`wda-turbo` v6) |
 | `turbotap tap-ocr TEXT` | Find `TEXT` and tap it once |
