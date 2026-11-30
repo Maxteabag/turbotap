@@ -346,7 +346,9 @@ pub(crate) fn run_bounded(argv: &[String], stdin: Option<&[u8]>, timeout: f64) -
     let Some((prog, args)) = argv.split_first() else {
         return Err("empty command".into());
     };
-    let mut child = Command::new(prog)
+    let mut cmd = Command::new(prog);
+    crate::config::apply_command_env(&mut cmd);
+    let mut child = cmd
         .args(args)
         .env_remove(crate::redaction::KEY_ENV)
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })

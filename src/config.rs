@@ -19,8 +19,54 @@ use std::sync::{Arc, RwLock};
 /// Seconds before re-applying `/appium/settings` for the same WDA session.
 pub const SESSION_SETTINGS_TTL: f64 = 1800.0;
 
+/// Active per-request environment snapshot installed by the warm daemon while
+/// holding its request execution lock, so worker/helper threads read the
+/// caller's environment without mutating process-global `environ`.
+static REQUEST_ENV: RwLock<Option<Arc<HashMap<String, String>>>> = RwLock::new(None);
+
+pub(crate) struct RequestEnvGuard {
+    prev: Option<Arc<HashMap<String, String>>>,
+}
+
+impl Drop for RequestEnvGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        *REQUEST_ENV.write().unwrap_or_else(|e| e.into_inner()) = prev;
+    }
+}
+
+/// Install an isolated environment snapshot for one daemon request without
+/// calling `std::env::set_var`. Restored on drop (including on panic).
+pub(crate) fn push_request_env(env: HashMap<String, String>) -> RequestEnvGuard {
+    let mut guard = REQUEST_ENV.write().unwrap_or_else(|e| e.into_inner());
+    let prev = guard.replace(Arc::new(env));
+    RequestEnvGuard { prev }
+}
+
+/// Apply the active daemon request environment (if any) to a child `Command`
+/// via `env_clear()` + `envs(...)`.
+pub fn apply_command_env(cmd: &mut std::process::Command) {
+    let map = REQUEST_ENV.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(map) = map {
+        cmd.env_clear();
+        cmd.envs(map.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    }
+}
+
 pub fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+    env_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+}
+
+pub fn temp_dir() -> PathBuf {
+    let guard = REQUEST_ENV.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_ref() {
+        if let Some(dir) = map.get("TMPDIR").filter(|s| !s.is_empty()) {
+            return PathBuf::from(dir);
+        }
+        return PathBuf::from("/tmp");
+    }
+    drop(guard);
+    std::env::temp_dir()
 }
 
 /// `os.path.expanduser`.
@@ -35,12 +81,26 @@ pub fn expanduser(p: &str) -> PathBuf {
 }
 
 pub fn env(key: &str) -> Option<String> {
+    let guard = REQUEST_ENV.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_ref() {
+        return map.get(key).cloned();
+    }
+    drop(guard);
     std::env::var(key).ok()
+}
+
+pub fn env_os(key: &str) -> Option<std::ffi::OsString> {
+    let guard = REQUEST_ENV.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_ref() {
+        return map.get(key).map(std::ffi::OsString::from);
+    }
+    drop(guard);
+    std::env::var_os(key)
 }
 
 /// Env var that is set and non-empty.
 pub fn env_nonempty(key: &str) -> Option<String> {
-    std::env::var(key).ok().filter(|s| !s.is_empty())
+    env(key).filter(|s| !s.is_empty())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -529,7 +589,9 @@ pub fn check_output_bounded(cmd: &str, timeout: Option<f64>) -> Result<String> {
         return Err(Error::value("empty command"));
     };
     // Never name the helper in errors: its path or arguments may embed the secret.
-    let mut child = std::process::Command::new(prog)
+    let mut command = std::process::Command::new(prog);
+    apply_command_env(&mut command);
+    let mut child = command
         .args(args)
         .env_remove(crate::redaction::KEY_ENV)
         .stdin(std::process::Stdio::null())

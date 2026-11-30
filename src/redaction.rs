@@ -368,8 +368,8 @@ fn read_key(key: &str) -> Option<[u8; 32]> {
 }
 
 pub(crate) fn configure(url: &str, udid: &str) -> Result<()> {
-    let path = std::env::var_os(DIR_ENV);
-    let key = std::env::var_os(KEY_ENV);
+    let path = crate::config::env_os(DIR_ENV);
+    let key = crate::config::env_os(KEY_ENV);
     if path.is_none() && key.is_none() {
         return Ok(());
     }
