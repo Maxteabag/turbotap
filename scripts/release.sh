@@ -44,8 +44,13 @@ for asset in "$linux" "$macos"; do
         if [[ $asset == "$linux" ]]; then
             mkdir "$scratch/source"
             git archive "$release_commit" | tar -xf - -C "$scratch/source"
-            buildbox-cargo --fetch release/turbotap --out "$scratch" "$scratch/source" build --locked --release
-            mv "$scratch/turbotap" "$scratch/$linux"
+            if [[ -n "${TURBOTAP_LINUX_BUILD_CMD:-}" ]]; then
+                bash -c "$TURBOTAP_LINUX_BUILD_CMD" _ "$scratch/source" "$scratch"
+                mv "$scratch/turbotap" "$scratch/$linux"
+            else
+                (cd "$scratch/source" && cargo build --locked --release)
+                mv "$scratch/source/target/release/turbotap" "$scratch/$linux"
+            fi
             [[ $("$scratch/$linux" --version) == "turbotap $version" ]]
         else
             scripts/build_release_macos.sh "$scratch" "$release_commit" "$version"

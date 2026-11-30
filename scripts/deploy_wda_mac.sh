@@ -12,7 +12,7 @@
 #   WDA_BUNDLE    WebDriverAgentRunner bundle identifier
 #   WDA_DEVICE    optional device key in ~/.config/turbotap/config.json
 #   WDA_KEYCHAIN_DIR  dir on the Mac with wda.keychain-db + kcpass, a dedicated signing
-#                     keychain unlocked over SSH (default ~/.local/share/iphone-use/signing)
+#                     keychain unlocked over SSH (default ~/.local/share/turbotap/signing)
 set -euo pipefail
 HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 PATCH="${WDA_PATCH:-$HERE/../patches/wda-turbo.patch}"
@@ -50,10 +50,11 @@ UDID="${WDA_UDID:-${IPHONE_UDID:-${CFG_UDID:-}}}"
 WDA_URL="${WDA_URL:-${CFG_URL:-}}"
 TEAM="${WDA_TEAM:-${CFG_TEAM:-}}"
 BUNDLE="${WDA_BUNDLE:-${CFG_BUNDLE:-}}"
-SRC="${WDA_SRC:-/var/tmp/WebDriverAgent}"
+# Per-device source and DerivedData directories prevent concurrent deploys from racing.
+SRC="${WDA_SRC:-/var/tmp/wda-src-$UDID}"
 # One DerivedData per device, so a build for one phone never rewrites the products another
 # phone's running runner uses. A --no-build deploy seeds it once from the shared one.
-DD="${WDA_DD:-/var/tmp/wda-dd-${WDA_UDID:-${IPHONE_UDID:-${CFG_UDID:-}}}}"
+DD="${WDA_DD:-/var/tmp/wda-dd-$UDID}"
 SHARED_DD="${WDA_SHARED_DD:-/var/tmp/wda-dd}"
 UPSTREAM_REF="${WDA_REF:-d17782422d55ff1e5e0ceb74eb1fd509cc0c35b6}"  # appium/WebDriverAgent 16.14.0
 BUILD=1
@@ -85,20 +86,48 @@ v = d.get("value") if isinstance(d.get("value"), dict) else {}
 ios = v.get("ios") if isinstance(v.get("ios"), dict) else {}
 print(d.get("sessionId") or v.get("sessionId") or "", v.get("bundleId") or "", v.get("pid", ""), "answered", ios.get("ip") or "", sep="|")' || true; }
 OLD_SID="$(wda_json /status | cut -d"|" -f1)"
-RUN_OUT="$(mktemp /var/tmp/wda-deploy.XXXXXX)"; trap 'rm -f "$RUN_OUT"' EXIT
-scp -q "$PATCH" "$MAC:/var/tmp/wda-turbo.patch"
+RUN_OUT="$(mktemp /var/tmp/wda-deploy.XXXXXX)"
+REMOTE_PATCH="$(ssh "$MAC" 'umask 077; mktemp /var/tmp/wda-turbo-patch.XXXXXX')"
+[[ "$REMOTE_PATCH" == /var/tmp/wda-turbo-patch.* ]] || { rm -f "$RUN_OUT"; echo "failed to allocate remote patch path" >&2; exit 1; }
+cleanup_local() {
+  rm -f "$RUN_OUT"
+  if [[ -n "${REMOTE_PATCH:-}" ]]; then
+    ssh "$MAC" REMOTE_PATCH="$REMOTE_PATCH" bash -c 'rm -f "$REMOTE_PATCH"' >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup_local EXIT
+scp -q "$PATCH" "$MAC:$REMOTE_PATCH"
 ssh "$MAC" BUILD="$BUILD" UDID="$UDID" PORT="$PORT" SHARED_DD="$SHARED_DD" TEAM="$TEAM" BUNDLE="$BUNDLE" REF="$UPSTREAM_REF" SRC="$SRC" DD="$DD" \
-  KCDIR="${WDA_KEYCHAIN_DIR:-}" XB="${WDA_XCODEBUILD:-}" bash -s <<'REMOTE' | tee "$RUN_OUT"
+  REMOTE_PATCH="$REMOTE_PATCH" KCDIR="${WDA_KEYCHAIN_DIR:-}" XB="${WDA_XCODEBUILD:-}" bash -s <<'REMOTE' | tee "$RUN_OUT"
 set -euo pipefail
-[[ -n "$XB" && -x "$XB" ]] || XB=/Applications/Xcode-26.6.app/Contents/Developer/usr/bin/xcodebuild
-[[ -x "$XB" ]] || XB=xcodebuild
-KCDIR="${KCDIR:-$HOME/.local/share/iphone-use/signing}"
+trap 'rm -f "$REMOTE_PATCH"' EXIT
+if [[ -z "$XB" || ! -x "$XB" ]]; then
+  XB="$(xcrun --find xcodebuild 2>/dev/null || command -v xcodebuild || echo xcodebuild)"
+fi
+KCDIR="${KCDIR:-$HOME/.local/share/turbotap/signing}"
 KC="$KCDIR/wda.keychain-db"
 PROV="$KCDIR/wda.mobileprovision"
 SIGN=(DEVELOPMENT_TEAM="$TEAM" CODE_SIGN_IDENTITY="Apple Development" PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE")
 if [[ -f "$KC" && -f "$KCDIR/kcpass" ]]; then
   # Over ssh the keychain is locked and codesign fails with errSecInternalComponent.
-  security unlock-keychain -p "$(cat "$KCDIR/kcpass")" "$KC"
+  # Unlock via `security -i` stdin so the keychain password never appears in ps argv.
+  python3 - "$KC" "$KCDIR/kcpass" <<'PYKC'
+import subprocess, sys
+kc, pw_path = sys.argv[1], sys.argv[2]
+with open(pw_path, "r", encoding="utf-8") as fh:
+    pw = fh.read().rstrip("\r\n")
+def q(s):
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+proc = subprocess.run(
+    ["security", "-i"],
+    input=f"unlock-keychain -p {q(pw)} {q(kc)}\n",
+    text=True,
+    capture_output=True,
+)
+if proc.returncode != 0:
+    sys.stderr.write(proc.stderr)
+    sys.exit(proc.returncode)
+PYKC
   security set-keychain-settings -t 3600 "$KC"
   # Ensure Xcode's provisioning matcher can see the signing identity in $KC.
   if ! security list-keychains -d user | grep -Fq "$KC"; then
@@ -127,12 +156,12 @@ if [[ "$BUILD" == 1 ]]; then
     git clone -q https://github.com/appium/WebDriverAgent.git "$SRC"
   fi
   cd "$SRC"
-  if git apply --reverse --check /var/tmp/wda-turbo.patch 2>/dev/null; then
+  if git apply --reverse --check "$REMOTE_PATCH" 2>/dev/null; then
     echo "wda-turbo patch already applied"
   else
     git fetch -q origin 2>/dev/null || true
     git checkout -q --force "$REF"
-    git apply /var/tmp/wda-turbo.patch
+    git apply "$REMOTE_PATCH"
     echo "wda-turbo patch applied on $REF"
   fi
   git checkout -q -- WebDriverAgent.xcodeproj/project.pbxproj
@@ -182,11 +211,30 @@ if [[ "$BUILD" != 1 ]] && ! ls "$DD"/Build/Products/*.xctestrun >/dev/null 2>&1;
     echo "no WebDriverAgent build in $DD or $SHARED_DD: run turbotap deploy (with a build) once" >&2; exit 1
   fi
 fi
-# Stop any WebDriverAgentRunner test session for this device (no pkill -f).
-for pid in $(ps -axo pid=,command= | awk -v u="$UDID" '/xcodebuild/ && /WebDriverAgentRunner/ && /test-without-building/ && index($0,u) {print $1}'); do
-  kill "$pid" 2>/dev/null || true
-done
-sleep 2
+# Stop any WebDriverAgentRunner test session for this device (SIGTERM -> SIGKILL escalation; no pkill -f).
+OLD_PIDS=()
+while IFS= read -r pid; do
+  [[ -n "$pid" ]] && OLD_PIDS+=("$pid")
+done < <(ps -axo pid=,command= | awk -v u="$UDID" '/xcodebuild/ && /WebDriverAgentRunner/ && /test-without-building/ && index($0,u) {print $1}')
+if (( ${#OLD_PIDS[@]} > 0 )); then
+  for pid in "${OLD_PIDS[@]}"; do
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+  for _ in 1 2 3 4 5 6; do
+    alive=0
+    for pid in "${OLD_PIDS[@]}"; do
+      kill -0 "$pid" 2>/dev/null && alive=1
+    done
+    (( alive == 0 )) && break
+    sleep 0.5
+  done
+  for pid in "${OLD_PIDS[@]}"; do
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+  done
+  sleep 0.5
+fi
 cd "$SRC"
 # One log per device, kept across restarts (the previous run moves to .1), so a
 # restart never wipes the evidence of why the last runner stopped working.
@@ -242,7 +290,7 @@ done
 # Runner alive but nothing answers: a locked phone keeps Xcode at "Testing started" until it
 # is unlocked by hand (it then starts by itself). Ask the device (read-only) and the log.
 if [[ "$why" == "no answer on $WDA_URL" ]] && runner_ok; then
-  lock="$(ssh "$MAC" "xcrun devicectl device info lockState --device '$UDID' 2>/dev/null | grep -i passcodeRequired; grep -c 'to Continue' '$LOG' 2>/dev/null" 2>/dev/null || true)"
+  lock="$(ssh "$MAC" UDID="$UDID" LOG="$LOG" bash -c 'xcrun devicectl device info lockState --device "$UDID" 2>/dev/null | grep -i passcodeRequired; grep -c "to Continue" "$LOG" 2>/dev/null' 2>/dev/null || true)"
   if grep -qi 'passcodeRequired.*true' <<<"$lock" || grep -qx '[1-9][0-9]*' <<<"$(tail -1 <<<"$lock")"; then
     echo "WDA did not come up: the phone $UDID is locked. Xcode waits for an unlock (runner pid $RPID stays alive) and the runner starts by itself afterwards; see $MAC:$LOG" >&2
     exit 3
@@ -252,6 +300,8 @@ fi
 # and run the whole deploy once more (the restart path kills it by UDID and starts anew).
 if [[ "$why" == *"no UI-testing access"* && -z "${WDA_DEPLOY_RETRIED:-}" ]]; then
   echo "runner pid $RPID has no UI-testing access (XCTest error 41); restarting it once" >&2
+  cleanup_local
+  trap - EXIT
   WDA_DEPLOY_RETRIED=1 exec bash "$0" --no-build
 fi
 if [[ "$why" == *"no UI-testing access"* ]]; then
