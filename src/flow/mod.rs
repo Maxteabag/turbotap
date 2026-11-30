@@ -242,7 +242,7 @@ pub fn safe_step(spec: &str) -> String {
 /// Resolve `env:VAR` / `cmd:COMMAND` so secrets never appear in argv or step logs.
 pub fn secret_arg(verb: &str, arg: &str) -> Result<String> {
     if let Some(var) = arg.strip_prefix("env:") {
-        let val = std::env::var(var).unwrap_or_default();
+        let val = crate::config::env(var).unwrap_or_default();
         if val.is_empty() {
             return Err(Error::flow(format!("{verb} env var {} is empty or unset", json::py_repr_str(var))));
         }
@@ -904,12 +904,7 @@ impl<R: Reader> Flow<R> {
             "gone" => self.gone(arg, None)?,
             "assert" => return some(self.assert_text(arg)?),
             "assertnot" => return some(self.assert_not_text(arg)?),
-            "tap" => {
-                if let Some(button) = self.tap_named_alert(arg)? {
-                    return some(button);
-                }
-                return some(self.tap_text(arg)?.into_step_text());
-            }
+            "tap" => return some(self.tap_step(arg)?),
             "tapif" => return some(self.tap_if(arg, 1.0)?),
             "tapbatch" => return some(self.tap_batch(arg)?),
             "toggle" => return some(self.toggle(arg)?),
@@ -980,7 +975,7 @@ impl<R: Reader> Flow<R> {
                 self.wait_input_focus();
                 self.last_tap_type = None;
                 self.mark_action(false, true);
-                if text.contains('\n') {
+                if text.contains(['\n', '\r']) {
                     self.guard_submit("multi-line type:")?;
                 }
                 // A secret only into the focused field when that is known and is the
@@ -1285,7 +1280,7 @@ impl<R: Reader> Flow<R> {
             // Long text: fast, with a landing probe (the read-back below still applies).
             self.type_long(&text)?;
         } else {
-            let r = if is_secret { self.bound_write(&eid, &text) } else { self.c.fast_keys(&text, None) };
+            let r = if is_secret { self.bound_write(&eid, &text) } else { self.c.fast_keys_redacted(&text, None, redact) };
             let red = redact || crate::wda::echoes_secret(&r, &text);
             check_wda_ok(r, "cleartype", red)?;
         }
@@ -1333,7 +1328,7 @@ impl<R: Reader> Flow<R> {
     fn type_digits(&mut self, arg: &str) -> Result<String> {
         self.mark_action(false, true);
         let raw = if let Some(var) = arg.strip_prefix("env:") {
-            let v = std::env::var(var).unwrap_or_default().trim().to_string();
+            let v = crate::config::env(var).unwrap_or_default().trim().to_string();
             if v.is_empty() {
                 return Err(Error::flow(format!("typedigits env var {} is empty or unset", json::py_repr_str(var))));
             }
@@ -1383,7 +1378,7 @@ impl<R: Reader> Flow<R> {
     fn pin_tap(&mut self, arg: &str) -> Result<String> {
         self.mark_action(false, false);
         let digits = if let Some(var) = arg.strip_prefix("env:") {
-            let v = std::env::var(var).unwrap_or_default().trim().to_string();
+            let v = crate::config::env(var).unwrap_or_default().trim().to_string();
             if v.is_empty() {
                 return Err(Error::flow(format!("pintap env var {} is empty or unset", json::py_repr_str(var))));
             }

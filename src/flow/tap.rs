@@ -361,8 +361,27 @@ impl<R: Reader> Flow<R> {
         Ok(self.observe_tap(target, before))
     }
 
+    /// Handle `tap:LABEL`. Only queries `/alert/text` upfront when SpringBoard or an
+    /// alert is already known active (or after `waitany:` matched an alert button);
+    /// otherwise resolves the in-app target directly and falls back to `/alert/text`
+    /// only if normal lookup misses.
+    pub(super) fn tap_step(&mut self, label: &str) -> Result<String> {
+        self.c.stop_check().map_err(Error::flow)?;
+        let check_alert_upfront = self.waitany_alert_button.is_some() || self.springboard_or_alert_active();
+        if check_alert_upfront {
+            if let Some(button) = self.tap_named_alert(label)? {
+                return Ok(button);
+            }
+        }
+        Ok(self.tap_text_inner(label, !check_alert_upfront)?.into_step_text())
+    }
+
     /// L3231.
     pub fn tap_text(&mut self, label: &str) -> Result<TapOutcome> {
+        self.tap_text_inner(label, false)
+    }
+
+    fn tap_text_inner(&mut self, label: &str, allow_alert_fallback: bool) -> Result<TapOutcome> {
         let app_confirmed = self.wait_active_app(1.5, 0.03, None);
         let (base, where_) = split_where(label);
         let where_ = where_set(where_.as_deref()).map(str::to_string);
@@ -500,6 +519,14 @@ impl<R: Reader> Flow<R> {
                         }
                     } else if find_control(&ctl_fb, &base, None, true).is_some() {
                         return Err(Error::flow(format!("{} is disabled", json::py_repr_str(&base))));
+                    }
+                    if allow_alert_fallback {
+                        if let Some(button) = self.tap_named_alert(label)? {
+                            return Ok(TapOutcome {
+                                target: Match::new(0, 0, button, None, 0),
+                                reaction_observed: true,
+                            });
+                        }
                     }
                     if wh.is_some() || base.starts_with("re:") {
                         return Err(e);

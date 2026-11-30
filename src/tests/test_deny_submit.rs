@@ -43,8 +43,10 @@ fn test_return_and_multiline_are_refused_when_the_keyboard_matches_the_callers_p
     let e = f.step("key:return").unwrap_err().to_string();
     assert!(e.contains("may submit") && e.contains("requested Return or newline input was not sent"), "{e}");
     assert_eq!(keys_sent(&m), 0);
-    // Multi-line text too; single-line text is typed with no keyboard read at all.
+    // Multi-line text too (\n and \r); single-line text is typed with no keyboard read at all.
     let e = f.step("type:line one\nline two").unwrap_err().to_string();
+    assert!(e.contains("multi-line type:"), "{e}");
+    let e = f.step("type:line one\rline two").unwrap_err().to_string();
     assert!(e.contains("multi-line type:"), "{e}");
     assert_eq!(keys_sent(&m), 0);
     let ui_reads = m.paths().iter().filter(|p| p.contains("/source?format=json")).count();

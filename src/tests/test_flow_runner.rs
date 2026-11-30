@@ -1121,9 +1121,30 @@ fn test_waitany_and_tap_use_live_named_alert_instead_of_foreground_controls() {
     mock.state().alert_text = None;
     mock.state().active_app = Seq::one(json!("com.example.target"));
     assert!(flow_err(flow.step(&format!("tap:{LABEL}"))).contains("no longer active"));
+    let alerts_before = mock.paths().iter().filter(|p| p.ends_with("/alert/text")).count();
     assert_eq!(step_s(&mut flow, &format!("waitany:Settings|{LABEL}")), "Settings");
+    assert_eq!(
+        mock.paths().iter().filter(|p| p.ends_with("/alert/text")).count(),
+        alerts_before,
+        "in-app waitany matched on screen must not query /alert/text upfront"
+    );
     assert_eq!(mock.calls_to(&path).len(), 1);
     assert!(mock.tapped_points().is_empty());
+
+    // Ordinary in-app tap does not query /alert/text when target is found on screen.
+    let mut in_app_st = MockState::default();
+    in_app_st.active_app = Seq::one(json!("com.example.target"));
+    let in_app_mock = MockWda::start(in_app_st);
+    let in_app_reader = FakeReader::new(vec![fr(&img, &lines), fr(&solid_img(120, (430, 932)), &lines)]);
+    let mut in_app_flow = mk_flow(&in_app_mock, &in_app_reader, 1.0);
+    in_app_flow.c.set_allowed_apps(vec!["com.example.target".into()]);
+    assert!(step_s(&mut in_app_flow, "tap:Settings").starts_with("Settings"));
+    assert_eq!(
+        in_app_mock.paths().iter().filter(|p| p.ends_with("/alert/text")).count(),
+        0,
+        "normal in-app tap must not issue upfront /alert/text"
+    );
+    assert_eq!(in_app_mock.tapped_points().len(), 1);
 }
 
 #[test]
