@@ -383,6 +383,9 @@ impl<R: Reader> Flow<R> {
                 return false;
             }
             let cur_bid = json::get(val, "bundleId");
+            if let Some(b) = cur_bid.as_str().filter(|s| !s.is_empty()) {
+                self.c.last_foreground = Some(b.to_string());
+            }
             if cur_bid.as_str() == Some(target.as_str()) {
                 self.pending_bundle = None;
                 return true;
@@ -661,6 +664,15 @@ impl<R: Reader> Flow<R> {
         Ok(Some(Match::new(0, 0, button, None, 0)))
     }
 
+    /// True when the latest foreground observation is SpringBoard or an alert was
+    /// already observed, so alert endpoints should be checked before normal OCR/UI.
+    pub(super) fn springboard_or_alert_active(&self) -> bool {
+        self.c.last_foreground.as_deref() == Some(SPRINGBOARD)
+            || self.last_app_bundle.as_deref() == Some(SPRINGBOARD)
+            || self.bundle.as_deref() == Some(SPRINGBOARD)
+            || self.last_alert_text.is_some()
+    }
+
     /// L2895.
     pub fn wait_any(&mut self, spec: &str, timeout: Option<f64>) -> Result<Match> {
         self.waitany_alert_button = None;
@@ -672,11 +684,15 @@ impl<R: Reader> Flow<R> {
         if parts.is_empty() {
             return Err(Error::flow("waitany requires at least one candidate (e.g. waitany:A|B)"));
         }
-        let alert_deadline = clock::now() + self.eff_timeout(timeout);
-        if let Some(m) = self.match_named_alert(&parts, alert_deadline)? {
-            return Ok(m);
-        }
         self.wait_active_app(1.5, 0.03, None);
+        let alert_deadline = clock::now() + self.eff_timeout(timeout);
+        let mut checked_alert = false;
+        if self.springboard_or_alert_active() {
+            checked_alert = true;
+            if let Some(m) = self.match_named_alert(&parts, alert_deadline)? {
+                return Ok(m);
+            }
+        }
         let cands: Vec<(String, Option<String>)> = parts.iter().map(|p| split_where(p)).collect();
         let first_hit = |lines: &[Line]| cands.iter().find_map(|(label, w)| find(lines, label, w.as_deref()));
         let start = clock::wall();
@@ -729,6 +745,7 @@ impl<R: Reader> Flow<R> {
             if (frames >= 2 || now - start >= 0.4) && (last_ui == 0.0 || now - last_ui >= 0.8) {
                 let remaining = end - now;
                 if remaining > 0.0 {
+                    checked_alert = true;
                     if let Some(m) = self.match_named_alert(&parts, clock::now() + remaining)? {
                         return Ok(m);
                     }
@@ -756,6 +773,11 @@ impl<R: Reader> Flow<R> {
             }
             if clock::wall() >= end {
                 break;
+            }
+        }
+        if !checked_alert {
+            if let Some(m) = self.match_named_alert(&parts, clock::now() + 2.0)? {
+                return Ok(m);
             }
         }
         Err(Error::flow(format!(

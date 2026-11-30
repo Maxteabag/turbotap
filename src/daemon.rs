@@ -13,13 +13,11 @@
 //! never re-run locally. Idle auto-exit (default 900 s, `TURBOTAP_DAEMON_IDLE`).
 //! Process lookup uses the socket and a lock file, never process-name matching.
 //!
-//! Per-request environment: the daemon replaces the process environment
-//! (`std::env::set_var`/`remove_var`) and working directory for the duration of one
-//! request and restores both afterwards. That is sound here because requests run
-//! strictly one at a time under `exec_lock`, and every thread a request starts (UI
-//! worker, OCR pools) is drained before the environment is restored; the only other
-//! threads (accept loop, connection handlers waiting on `exec_lock`) never read the
-//! environment.
+//! Per-request environment: the daemon installs an isolated in-process request
+//! environment overlay ([`crate::config::push_request_env`]) and switches the
+//! working directory for the duration of one request, passing the caller's
+//! environment explicitly to spawned child processes via `Command::envs` instead
+//! of mutating process-global `environ` with `std::env::set_var`.
 use crate::error::{Error, Result};
 use crate::json;
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -28,11 +26,9 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json as j, Map, Value};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -640,26 +636,6 @@ fn restore_cwd_dir(dir: &std::fs::File) -> std::io::Result<()> {
     }
 }
 
-struct BaselineState {
-    entries: Vec<(OsString, OsString)>,
-    index: HashMap<OsString, usize>,
-    seen: Vec<bool>,
-    mutated: Vec<bool>,
-    deltas: Vec<(OsString, Option<OsString>)>,
-}
-
-impl BaselineState {
-    fn capture() -> BaselineState {
-        let entries: Vec<(OsString, OsString)> = std::env::vars_os().collect();
-        let mut index = HashMap::with_capacity(entries.len());
-        for (i, (k, _)) in entries.iter().enumerate() {
-            index.insert(k.clone(), i);
-        }
-        let n = entries.len();
-        BaselineState { entries, index, seen: vec![false; n], mutated: vec![false; n], deltas: Vec::with_capacity(16) }
-    }
-}
-
 struct State {
     last_activity: f64,
     requests: u64,
@@ -681,7 +657,7 @@ struct Inner {
     /// Fast flag so steady-state requests skip locking `warm_thread`.
     warm_pending: AtomicBool,
     warm_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
-    exec_lock: Mutex<Option<BaselineState>>,
+    exec_lock: Mutex<()>,
     state: Mutex<State>,
 }
 
@@ -729,7 +705,7 @@ impl Server {
                 wake_write: Mutex::new(None),
                 warm_pending: AtomicBool::new(false),
                 warm_thread: Mutex::new(None),
-                exec_lock: Mutex::new(None),
+                exec_lock: Mutex::new(()),
                 state: Mutex::new(State { last_activity: crate::clock::now(), requests: 0, busy: 0 }),
             }),
             listener: None,
@@ -1342,7 +1318,7 @@ fn run(inner: &Inner, conn: &UnixStream, reader: &mut FastLines, req: ServerReq<
     }
     touch(inner, 1);
     let res = (|| -> std::io::Result<()> {
-        let mut exec_guard = match inner.exec_lock.try_lock() {
+        let _exec_guard = match inner.exec_lock.try_lock() {
             Ok(g) => g,
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
@@ -1353,7 +1329,7 @@ fn run(inner: &Inner, conn: &UnixStream, reader: &mut FastLines, req: ServerReq<
         if inner.stopping.load(Ordering::SeqCst) {
             return send(conn, &j!({"error": "stopping"}));
         }
-        // Ensure background OCR warm-up finishes before mutating env/cwd for the first request.
+        // Ensure background OCR warm-up finishes before switching request env/cwd.
         join_warm(inner);
         if inner.stopping.load(Ordering::SeqCst) {
             return send(conn, &j!({"error": "stopping"}));
@@ -1375,8 +1351,7 @@ fn run(inner: &Inner, conn: &UnixStream, reader: &mut FastLines, req: ServerReq<
         }
         conn.set_read_timeout(None)?;
         conn.set_write_timeout(None)?;
-        let baseline = exec_guard.get_or_insert_with(BaselineState::capture);
-        let code = execute(conn, &argv, &env, &cwd, baseline, inner.cwd_dir.get(), &inner.stopping);
+        let code = execute(conn, &argv, &env, &cwd, inner.cwd_dir.get(), &inner.stopping);
         if inner.stopping.load(Ordering::SeqCst) {
             wake_server(inner);
         }
@@ -1398,51 +1373,48 @@ fn drain_request_work() {
     }
 }
 
-/// True when `std::env::set_var(k, v)` accepts the pair (no panic): a non-empty
-/// key without `=` or NUL, and a value without NUL.
+/// True when `k=v` is a valid environment entry: a non-empty key without `=` or
+/// NUL, and a value without NUL.
 pub fn valid_env_entry(k: &str, v: &str) -> bool {
     !k.is_empty() && !k.contains('=') && !k.contains('\0') && !v.contains('\0')
 }
 
-fn valid_os_env_entry(k: &OsStr, v: &OsStr) -> bool {
-    let (kb, vb) = (k.as_bytes(), v.as_bytes());
-    !kb.is_empty() && !kb.contains(&b'=') && !kb.contains(&0) && !vb.contains(&0)
+/// Build an owned request environment map from decoded JSON pairs (last key wins
+/// on duplicates), defaulting `OMP_THREAD_LIMIT=1` when unset so spawned OCR tools
+/// never oversubscribe.
+fn build_request_env(target: &[(Cow<'_, str>, Cow<'_, str>)]) -> HashMap<String, String> {
+    let mut map = HashMap::with_capacity(target.len() + 1);
+    for (k, v) in target {
+        if valid_env_entry(k.as_ref(), v.as_ref()) {
+            map.insert(k.as_ref().to_string(), v.as_ref().to_string());
+        }
+    }
+    map.entry("OMP_THREAD_LIMIT".to_string()).or_insert_with(|| "1".to_string());
+    map
 }
 
-fn is_config_env_key(k: &OsStr) -> bool {
-    k == OsStr::new("HOME") || k == OsStr::new("WDA_CONFIG") || k == OsStr::new("WDA_MAC_HOST")
-}
-
-/// Restores the daemon's own environment, working directory and output sink when
-/// dropped, so a panic anywhere in request setup, execution or cleanup can never
-/// leave the next request with this caller's process state.
-///
-/// Normal requests record only the small delta list (`deltas`) against the cached
-/// [`BaselineState`] and replay those deltas on drop with zero `std::env::vars_os()`
-/// calls. If a panic occurs, drop falls back to a full live `vars_os()` diff against
-/// `baseline.env` so any unexpected mutation is still completely reverted.
+/// Restores the daemon's request environment overlay, working directory and output
+/// sink when dropped, so a panic anywhere in request setup, execution or cleanup
+/// can never leak this caller's state to the next request. Never mutates
+/// process-global `environ`.
 struct RequestStateGuard<'a> {
-    baseline: &'a mut BaselineState,
+    env_guard: Option<crate::config::RequestEnvGuard>,
     cwd_dir: Option<&'a std::fs::File>,
     stopping: &'a AtomicBool,
     cwd_changed: bool,
-    config_env_changed: bool,
     panicked: bool,
 }
 
 impl<'a> RequestStateGuard<'a> {
     fn new(
-        baseline: &'a mut BaselineState,
         cwd_dir: Option<&'a std::fs::File>,
         stopping: &'a AtomicBool,
     ) -> RequestStateGuard<'a> {
-        baseline.deltas.clear();
         RequestStateGuard {
-            baseline,
+            env_guard: None,
             cwd_dir,
             stopping,
             cwd_changed: false,
-            config_env_changed: false,
             panicked: false,
         }
     }
@@ -1450,22 +1422,8 @@ impl<'a> RequestStateGuard<'a> {
 
 impl Drop for RequestStateGuard<'_> {
     fn drop(&mut self) {
-        let mut reload_cfg = self.config_env_changed;
         let panicking = self.panicked || std::thread::panicking();
-        if panicking {
-            if restore_env_diff(&self.baseline.entries) {
-                reload_cfg = true;
-            }
-            self.baseline.deltas.clear();
-        } else {
-            for (k, prev) in self.baseline.deltas.drain(..).rev() {
-                match prev {
-                    Some(v) if valid_os_env_entry(&k, &v) => std::env::set_var(&k, &v),
-                    None => std::env::remove_var(&k),
-                    _ => {}
-                }
-            }
-        }
+        let had_env = self.env_guard.take().is_some();
         if self.cwd_changed || panicking {
             match self.cwd_dir {
                 Some(dir) => {
@@ -1483,7 +1441,7 @@ impl Drop for RequestStateGuard<'_> {
             }
         }
         crate::out::set_sink(None);
-        if reload_cfg {
+        if had_env {
             let _ = std::panic::catch_unwind(crate::config::reload);
         }
     }
@@ -1495,7 +1453,6 @@ fn execute(
     argv: &[String],
     env: &[(Cow<'_, str>, Cow<'_, str>)],
     cwd: &str,
-    baseline: &mut BaselineState,
     cwd_dir: Option<&std::fs::File>,
     stopping: &AtomicBool,
 ) -> i32 {
@@ -1507,10 +1464,10 @@ fn execute(
         }),
         Err(_) => return 1,
     };
-    // Installed before any process state changes; restores it on every exit path.
-    let mut restore = RequestStateGuard::new(baseline, cwd_dir, stopping);
+    // Installed before any request state changes; restores it on every exit path.
+    let mut restore = RequestStateGuard::new(cwd_dir, stopping);
     crate::out::set_sink(Some(sink.clone()));
-    restore.config_env_changed = apply_request_env(restore.baseline, env);
+    restore.env_guard = Some(crate::config::push_request_env(build_request_env(env)));
     let code = match std::env::set_current_dir(cwd) {
         Err(e) => {
             let err = crate::cli::py_os_error(&e, cwd);
@@ -1539,109 +1496,6 @@ fn execute(
         crate::errln!("turbotap: internal error while draining request work");
     }
     code
-}
-
-/// Diff-apply the request's environment onto the process environment using the cached
-/// slot-indexed [`BaselineState`] (zero per-request `HashMap` allocation). Records every
-/// change in `baseline.deltas` for O(deltas) restoration on drop. Returns true when any
-/// config-affecting key changed.
-fn apply_request_env(baseline: &mut BaselineState, target: &[(Cow<'_, str>, Cow<'_, str>)]) -> bool {
-    let omp_key = OsStr::new("OMP_THREAD_LIMIT");
-    let omp_default = OsStr::new("1");
-    baseline.seen.fill(false);
-    baseline.mutated.fill(false);
-    baseline.deltas.clear();
-    let mut config_changed = false;
-    let mut omp_in_target = false;
-    for (k, new_v) in target {
-        let ks = OsStr::new(k.as_ref());
-        let vs = OsStr::new(new_v.as_ref());
-        if ks == omp_key {
-            omp_in_target = true;
-        }
-        if let Some(&idx) = baseline.index.get(ks) {
-            baseline.seen[idx] = true;
-            let already_mutated = baseline.mutated[idx];
-            if (already_mutated || baseline.entries[idx].1.as_os_str() != vs) && valid_os_env_entry(ks, vs) {
-                if is_config_env_key(ks) {
-                    config_changed = true;
-                }
-                if !already_mutated {
-                    baseline.mutated[idx] = true;
-                    baseline
-                        .deltas
-                        .push((baseline.entries[idx].0.clone(), Some(baseline.entries[idx].1.clone())));
-                }
-                std::env::set_var(ks, vs);
-            }
-        } else if valid_os_env_entry(ks, vs) {
-            if is_config_env_key(ks) {
-                config_changed = true;
-            }
-            baseline.deltas.push((OsString::from(k.as_ref()), None));
-            std::env::set_var(ks, vs);
-        }
-    }
-    for (idx, &present) in baseline.seen.iter().enumerate() {
-        if present {
-            continue;
-        }
-        let (k, cur_v) = &baseline.entries[idx];
-        let ks = k.as_os_str();
-        if !omp_in_target && ks == omp_key && cur_v.as_os_str() == omp_default {
-            continue;
-        }
-        if is_config_env_key(ks) {
-            config_changed = true;
-        }
-        baseline.deltas.push((k.clone(), Some(cur_v.clone())));
-        std::env::remove_var(ks);
-    }
-    if !omp_in_target {
-        let prev = baseline.index.get(omp_key).map(|&idx| &baseline.entries[idx].1);
-        if prev.map(OsString::as_os_str) != Some(omp_default) {
-            baseline.deltas.push((omp_key.to_os_string(), prev.cloned()));
-            std::env::set_var(omp_key, omp_default);
-        }
-    }
-    config_changed
-}
-
-/// Panic-fallback full diff restore against `saved`, inspecting the live environment
-/// so any unexpected mutations during a panic are completely reverted.
-fn restore_env_diff(saved: &[(OsString, OsString)]) -> bool {
-    let mut remaining: HashMap<&OsStr, &OsStr> = HashMap::with_capacity(saved.len());
-    for (k, v) in saved {
-        remaining.insert(k.as_os_str(), v.as_os_str());
-    }
-    let mut config_changed = false;
-    for (k, cur_v) in std::env::vars_os() {
-        match remaining.remove(k.as_os_str()) {
-            None => {
-                if is_config_env_key(&k) {
-                    config_changed = true;
-                }
-                std::env::remove_var(&k);
-            }
-            Some(saved_v) => {
-                if cur_v.as_os_str() != saved_v && valid_os_env_entry(&k, saved_v) {
-                    if is_config_env_key(&k) {
-                        config_changed = true;
-                    }
-                    std::env::set_var(&k, saved_v);
-                }
-            }
-        }
-    }
-    for (k, saved_v) in remaining {
-        if valid_os_env_entry(k, saved_v) {
-            if is_config_env_key(k) {
-                config_changed = true;
-            }
-            std::env::set_var(k, saved_v);
-        }
-    }
-    config_changed
 }
 
 /// Bind, warm (async overlapping `ping`/accept) and serve until stopped or idle (Python `serve`).
@@ -1800,55 +1654,51 @@ mod unit {
     use crate::testutil::set_env;
 
     #[test]
-    fn diff_env_apply_and_restore_is_exact_and_panic_safe() {
+    fn request_env_overlay_is_isolated_panic_safe_and_never_mutates_process_environ() {
         let _lock = set_env(&[("TT_DIFF_KEEP", Some("same")), ("TT_DIFF_MOD", Some("old")), ("TT_DIFF_ADD", None)]);
-        let mut baseline = BaselineState::capture();
-        let make_target = |entries: &[(OsString, OsString)]| -> Vec<(Cow<'static, str>, Cow<'static, str>)> {
-            let mut target: Vec<(Cow<'static, str>, Cow<'static, str>)> = entries
-                .iter()
-                .filter_map(|(k, v)| Some((Cow::<str>::Owned(k.to_str()?.to_string()), Cow::<str>::Owned(v.to_str()?.to_string()))))
-                .filter(|(k, _)| k.as_ref() != "TT_DIFF_KEEP")
-                .collect();
-            for (k, v) in &mut target {
-                if k.as_ref() == "TT_DIFF_MOD" {
-                    *v = Cow::Borrowed("new");
-                }
-            }
-            target.push((Cow::Borrowed("TT_DIFF_ADD"), Cow::Borrowed("added")));
-            target
-        };
+        let target: Vec<(Cow<'static, str>, Cow<'static, str>)> = vec![
+            (Cow::Borrowed("TT_DIFF_MOD"), Cow::Borrowed("first")),
+            (Cow::Borrowed("TT_DIFF_MOD"), Cow::Borrowed("new")),
+            (Cow::Borrowed("TT_DIFF_ADD"), Cow::Borrowed("added")),
+            (Cow::Borrowed("PATH"), Cow::Owned(std::env::var("PATH").unwrap_or_default())),
+        ];
         let stopping = AtomicBool::new(false);
         let cwd_dir = open_cwd_dir().unwrap();
-        let target = make_target(&baseline.entries);
-        // Normal delta-replay restoration path (zero vars_os() scan).
         {
-            let guard = RequestStateGuard::new(&mut baseline, Some(&cwd_dir), &stopping);
-            apply_request_env(guard.baseline, &target);
-            assert_eq!(std::env::var("TT_DIFF_KEEP").ok(), None);
-            assert_eq!(std::env::var("TT_DIFF_MOD").ok().as_deref(), Some("new"));
-            assert_eq!(std::env::var("TT_DIFF_ADD").ok().as_deref(), Some("added"));
+            let mut guard = RequestStateGuard::new(Some(&cwd_dir), &stopping);
+            guard.env_guard = Some(crate::config::push_request_env(build_request_env(&target)));
+            // config::env sees the request's overlay (last duplicate wins, omitted baseline hidden).
+            assert_eq!(crate::config::env("TT_DIFF_KEEP"), None);
+            assert_eq!(crate::config::env("TT_DIFF_MOD").as_deref(), Some("new"));
+            assert_eq!(crate::config::env("TT_DIFF_ADD").as_deref(), Some("added"));
+            assert_eq!(crate::config::env("OMP_THREAD_LIMIT").as_deref(), Some("1"));
+            // Process-global environ is untouched (no UB set_var across threads).
+            assert_eq!(std::env::var("TT_DIFF_KEEP").ok().as_deref(), Some("same"));
+            assert_eq!(std::env::var("TT_DIFF_MOD").ok().as_deref(), Some("old"));
+            assert_eq!(std::env::var("TT_DIFF_ADD").ok(), None);
+            // Spawned commands receive the request env via Command::envs.
+            let mut cmd = std::process::Command::new("/bin/sh");
+            crate::config::apply_command_env(&mut cmd);
+            let out = cmd.args(["-c", "printf '%s|%s|%s' \"$TT_DIFF_KEEP\" \"$TT_DIFF_MOD\" \"$TT_DIFF_ADD\""]).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "|new|added");
         }
         assert!(!stopping.load(Ordering::SeqCst));
-        assert_eq!(std::env::var("TT_DIFF_KEEP").ok().as_deref(), Some("same"));
-        assert_eq!(std::env::var("TT_DIFF_MOD").ok().as_deref(), Some("old"));
-        assert_eq!(std::env::var("TT_DIFF_ADD").ok(), None);
+        assert_eq!(crate::config::env("TT_DIFF_KEEP").as_deref(), Some("same"));
+        assert_eq!(crate::config::env("TT_DIFF_MOD").as_deref(), Some("old"));
+        assert_eq!(crate::config::env("TT_DIFF_ADD"), None);
 
-        // Panic fallback path reverts unexpected mid-request mutations too.
-        {
-            let mut guard = RequestStateGuard::new(&mut baseline, Some(&cwd_dir), &stopping);
-            apply_request_env(guard.baseline, &target);
-            std::env::set_var("TT_DIFF_EXTRA", "mutated");
-            guard.panicked = true;
-        }
-        assert!(!stopping.load(Ordering::SeqCst));
-        assert_eq!(std::env::var("TT_DIFF_KEEP").ok().as_deref(), Some("same"));
-        assert_eq!(std::env::var("TT_DIFF_MOD").ok().as_deref(), Some("old"));
-        assert_eq!(std::env::var("TT_DIFF_ADD").ok(), None);
-        assert_eq!(std::env::var("TT_DIFF_EXTRA").ok(), None);
+        // Panic unwind still restores the overlay cleanly.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut guard = RequestStateGuard::new(Some(&cwd_dir), &stopping);
+            guard.env_guard = Some(crate::config::push_request_env(build_request_env(&target)));
+            assert_eq!(crate::config::env("TT_DIFF_ADD").as_deref(), Some("added"));
+            panic!("boom");
+        }));
+        assert_eq!(crate::config::env("TT_DIFF_ADD"), None);
 
         // Failed cwd restoration retires the daemon before accepting another request.
         {
-            let mut guard = RequestStateGuard::new(&mut baseline, None, &stopping);
+            let mut guard = RequestStateGuard::new(None, &stopping);
             guard.cwd_changed = true;
         }
         assert!(stopping.load(Ordering::SeqCst));

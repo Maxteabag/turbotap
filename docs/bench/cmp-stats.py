@@ -17,7 +17,10 @@ for r in rows:
     for s, ms in r["steps"]:
         if ms is None: continue
         k = s.split(":")[0] if not s.startswith("read") else s
-        if s.startswith(("tap:re:^Generelt", "tap:Om")): k = "tap:" + ("Generelt" if "Generelt" in s else "Om")
+        if s.startswith("tap:"):
+            target = s[4:].split("@", 1)[0].removeprefix("re:").strip("^$")
+            if target:
+                k = "tap:" + target
         step[f"{r['label']}/{k}"][r["ver"]].append(ms)
 def fmt(v):
     if not v: return "–"

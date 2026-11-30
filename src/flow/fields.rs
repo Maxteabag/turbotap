@@ -595,7 +595,7 @@ impl<R: Reader> Flow<R> {
         let n = text.chars().count() as f64;
         let freq = crate::config::typing_freq().unwrap_or(FILL_TYPING_FREQ);
         let timeout = (10.0 + 2.0 * n / (freq as f64).max(1.0)).max(crate::wda::DEFAULT_TIMEOUT);
-        let r = self.c.fast_keys_timeout(text, Some(freq), timeout);
+        let r = self.c.fast_keys_timeout_redacted(text, Some(freq), timeout, redact);
         let red = redact || crate::wda::echoes_secret(&r, text);
         check_wda_ok(r, what, red)?;
         Ok(())

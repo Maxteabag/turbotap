@@ -602,31 +602,72 @@ index 97afb7b..e0a887c 100644
  
      [[FBRoute POST:@"/wda/pickerwheel/:uuid/select"] respondWithTarget:self action:@selector(handleWheelSelect:)],
  #endif
-@@ -509,6 +529,379 @@
+@@ -509,6 +529,483 @@
    return FBResponseWithOK();
  }
  
 +// wda-turbo: synthesize an event record and wake the current CFRunLoop immediately
-+// upon XPC completion, bypassing FBRunLoopSpinner's 100 ms FBWaitInterval sleep.
-+static BOOL FBSynthesizeEventFast(XCSynthesizedEventRecord *record, NSError *__autoreleasing *error)
++// upon XPC completion, bypassing FBRunLoopSpinner's 100 ms FBWaitInterval sleep,
++// with a bounded timeout, @try/@catch and explicit completion result checking.
++static BOOL FBSynthesizeEventFastWithTimeout(XCSynthesizedEventRecord *record,
++                                             NSTimeInterval timeoutSec,
++                                             NSError *__autoreleasing *error)
 +{
++  if (!isfinite(timeoutSec) || timeoutSec <= 0.0) {
++    timeoutSec = 30.0;
++  }
 +  __block NSError *innerError = nil;
++  __block BOOL innerResult = NO;
 +  __block atomic_bool done = false;
++  __block atomic_bool timedOut = false;
++  __block atomic_bool invoked = false;
 +  CFRunLoopRef rl = CFRunLoopGetCurrent();
 +  CFRetain(rl);
-+  [[XCUIDevice.sharedDevice eventSynthesizer] synthesizeEvent:record
-+                                                   completion:^(_Bool result, NSError *invokeError) {
-+    (void)result;
-+    if (nil != invokeError) {
-+      innerError = invokeError;
++  @try {
++    [[XCUIDevice.sharedDevice eventSynthesizer] synthesizeEvent:record
++                                                     completion:^(_Bool result, NSError *invokeError) {
++      if (atomic_exchange_explicit(&invoked, true, memory_order_acq_rel)) {
++        return;
++      }
++      innerResult = result ? YES : NO;
++      if (nil != invokeError) {
++        innerError = invokeError;
++      }
++      atomic_store_explicit(&done, true, memory_order_release);
++      if (!atomic_load_explicit(&timedOut, memory_order_acquire)) {
++        CFRunLoopStop(rl);
++        CFRunLoopWakeUp(rl);
++      }
++      CFRelease(rl);
++    }];
++  } @catch (NSException *exception) {
++    if (!atomic_exchange_explicit(&invoked, true, memory_order_acq_rel)) {
++      CFRelease(rl);
 +    }
-+    atomic_store_explicit(&done, true, memory_order_release);
-+    CFRunLoopStop(rl);
-+    CFRunLoopWakeUp(rl);
-+    CFRelease(rl);
-+  }];
++    if (error) {
++      NSString *msg = [NSString stringWithFormat:@"%@: %@",
++                       exception.name ?: @"NSException",
++                       exception.reason ?: @"event synthesis threw an exception"];
++      *error = [NSError errorWithDomain:@"com.turbotap.wda"
++                                   code:3
++                               userInfo:@{NSLocalizedDescriptionKey: msg}];
++    }
++    return NO;
++  }
++  NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + timeoutSec;
 +  while (!atomic_load_explicit(&done, memory_order_acquire)) {
-+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, (Boolean)true);
++    NSTimeInterval remaining = deadline - NSProcessInfo.processInfo.systemUptime;
++    if (remaining <= 0.0) {
++      atomic_store_explicit(&timedOut, true, memory_order_release);
++      if (error) {
++        NSString *msg = [NSString stringWithFormat:@"Timed out synthesizing event after %.1fs", timeoutSec];
++        *error = [NSError errorWithDomain:@"com.turbotap.wda"
++                                     code:1
++                                 userInfo:@{NSLocalizedDescriptionKey: msg}];
++      }
++      return NO;
++    }
++    CFRunLoopRunInMode(kCFRunLoopDefaultMode, MIN(0.02, remaining), (Boolean)true);
 +  }
 +  if (nil != innerError) {
 +    if (error) {
@@ -634,15 +675,39 @@ index 97afb7b..e0a887c 100644
 +    }
 +    return NO;
 +  }
++  if (!innerResult) {
++    if (error) {
++      *error = [NSError errorWithDomain:@"com.turbotap.wda"
++                                   code:2
++                               userInfo:@{NSLocalizedDescriptionKey: @"Event synthesis returned failure without an error"}];
++    }
++    return NO;
++  }
 +  return YES;
++}
++
++static BOOL FBSynthesizeEventFast(XCSynthesizedEventRecord *record, NSError *__autoreleasing *error)
++{
++  return FBSynthesizeEventFastWithTimeout(record, 30.0, error);
++}
++
++static UIInterfaceOrientation FBFastInterfaceOrientation(FBRouteRequest *request)
++{
++  XCUIApplication *app = request.session.activeApplication ?: XCUIApplication.fb_activeApplication;
++  UIInterfaceOrientation orientation = (nil != app) ? app.interfaceOrientation : UIInterfaceOrientationPortrait;
++  if (orientation == UIInterfaceOrientationUnknown) {
++    orientation = UIInterfaceOrientationPortrait;
++  }
++  return orientation;
 +}
 +
 +static BOOL FBExtractFiniteDouble(id _Nullable raw, double *outVal)
 +{
-+  if (nil == raw || ![raw respondsToSelector:@selector(doubleValue)]) {
++  if (nil == raw || ![raw isKindOfClass:NSNumber.class]
++      || CFGetTypeID((__bridge CFTypeRef)raw) == CFBooleanGetTypeID()) {
 +    return NO;
 +  }
-+  double v = [raw doubleValue];
++  double v = [(NSNumber *)raw doubleValue];
 +  if (!isfinite(v)) {
 +    return NO;
 +  }
@@ -679,19 +744,28 @@ index 97afb7b..e0a887c 100644
 +// Body: {"x": 215, "y": 600, "duration": 0.02 (s, optional)}
 ++ (id<FBResponsePayload>)handleFastTap:(FBRouteRequest *)request
 +{
-+  if (nil == request.arguments[@"x"] || nil == request.arguments[@"y"]) {
-+    return FBResponseWithStatus([FBCommandStatus invalidArgumentErrorWithMessage:@"'x' and 'y' are required" traceback:nil]);
++  NSDictionary *a = request.arguments ?: @{};
++  double xVal = 0.0;
++  double yVal = 0.0;
++  if (!FBExtractFiniteDouble(a[@"x"], &xVal) || !FBExtractFiniteDouble(a[@"y"], &yVal)) {
++    return FBResponseWithStatus([FBCommandStatus invalidArgumentErrorWithMessage:@"'x' and 'y' are required finite numbers" traceback:nil]);
 +  }
-+  CGPoint point = CGPointMake((CGFloat)[request.arguments[@"x"] doubleValue],
-+                              (CGFloat)[request.arguments[@"y"] doubleValue]);
-+  double duration = nil == request.arguments[@"duration"] ? 0.02 : [request.arguments[@"duration"] doubleValue];
++  double duration = 0.02;
++  if (nil != a[@"duration"]) {
++    if (!FBExtractFiniteDouble(a[@"duration"], &duration)) {
++      return FBResponseWithStatus([FBCommandStatus invalidArgumentErrorWithMessage:@"'duration' must be a finite number" traceback:nil]);
++    }
++    duration = FBClampDouble(duration, 0.005, 60.0);
++  }
++  CGPoint point = CGPointMake((CGFloat)xVal, (CGFloat)yVal);
++  UIInterfaceOrientation orientation = FBFastInterfaceOrientation(request);
 +  XCSynthesizedEventRecord *record = [[XCSynthesizedEventRecord alloc] initWithName:@"wda-turbo fast tap"
-+                                                               interfaceOrientation:UIInterfaceOrientationPortrait];
++                                                               interfaceOrientation:orientation];
 +  XCPointerEventPath *path = [[XCPointerEventPath alloc] initForTouchAtPoint:point offset:0];
 +  [path liftUpAtOffset:duration];
 +  [record addPointerEventPath:path];
 +  NSError *error = nil;
-+  if (!FBSynthesizeEventFast(record, &error)) {
++  if (!FBSynthesizeEventFastWithTimeout(record, MAX(30.0, duration + 15.0), &error)) {
 +    return FBResponseWithUnknownError(error);
 +  }
 +  return FBResponseWithOK();
@@ -724,8 +798,9 @@ index 97afb7b..e0a887c 100644
 +    interval = FBClampDouble(interval, 0.01, 2.0);
 +  }
 +  CGPoint point = CGPointMake((CGFloat)xVal, (CGFloat)yVal);
++  UIInterfaceOrientation orientation = FBFastInterfaceOrientation(request);
 +  XCSynthesizedEventRecord *record = [[XCSynthesizedEventRecord alloc] initWithName:@"wda-turbo fast double tap"
-+                                                               interfaceOrientation:UIInterfaceOrientationPortrait];
++                                                               interfaceOrientation:orientation];
 +  XCPointerEventPath *tap1 = [[XCPointerEventPath alloc] initForTouchAtPoint:point offset:0.0];
 +  [tap1 liftUpAtOffset:duration];
 +  [record addPointerEventPath:tap1];
@@ -751,12 +826,13 @@ index 97afb7b..e0a887c 100644
 +  if (!FBExtractFiniteDouble(a[@"scale"], &scale) || scale <= 0.0) {
 +    return FBResponseWithStatus([FBCommandStatus invalidArgumentErrorWithMessage:@"'scale' is required and must be a finite number > 0" traceback:nil]);
 +  }
++  UIInterfaceOrientation orientation = FBFastInterfaceOrientation(request);
 +  CGSize screenSize = CGSizeMake((CGFloat)430.0, (CGFloat)932.0);
 +#if !TARGET_OS_WATCH
 +  CGSize mainSize = UIScreen.mainScreen.bounds.size;
 +  if (isfinite((double)mainSize.width) && isfinite((double)mainSize.height)
 +      && mainSize.width >= (CGFloat)1.0 && mainSize.height >= (CGFloat)1.0) {
-+    screenSize = mainSize;
++    screenSize = FBAdjustDimensionsForApplication(mainSize, orientation);
 +  }
 +#endif
 +  double cxVal = (double)screenSize.width * 0.5;
@@ -815,7 +891,7 @@ index 97afb7b..e0a887c 100644
 +                              FBClampCGFloat(cy + endD, margin, maxY));
 +
 +  XCSynthesizedEventRecord *record = [[XCSynthesizedEventRecord alloc] initWithName:@"wda-turbo fast pinch"
-+                                                               interfaceOrientation:UIInterfaceOrientationPortrait];
++                                                               interfaceOrientation:orientation];
 +  XCPointerEventPath *finger1 = [[XCPointerEventPath alloc] initForTouchAtPoint:p1Start offset:0.0];
 +  [finger1 moveToPoint:p1End atOffset:duration];
 +  [finger1 liftUpAtOffset:duration + 0.02];
@@ -882,10 +958,11 @@ index 97afb7b..e0a887c 100644
 +  // chunk at <= 4 paths per record so long sequences (e.g. 6-digit PINs) never drop trailing taps.
 +  const NSUInteger kMaxPathsPerRecord = 4U;
 +  double step = duration + interval;
++  UIInterfaceOrientation orientation = FBFastInterfaceOrientation(request);
 +  for (NSUInteger start = 0U; start < cgPoints.count; start += kMaxPathsPerRecord) {
 +    NSUInteger chunkLen = MIN(kMaxPathsPerRecord, cgPoints.count - start);
 +    XCSynthesizedEventRecord *record = [[XCSynthesizedEventRecord alloc] initWithName:@"wda-turbo fast tap batch"
-+                                                                 interfaceOrientation:UIInterfaceOrientationPortrait];
++                                                                 interfaceOrientation:orientation];
 +    for (NSUInteger j = 0U; j < chunkLen; j++) {
 +      CGPoint pt = cgPoints[start + j].CGPointValue;
 +      double offset = (double)j * step;
@@ -894,7 +971,7 @@ index 97afb7b..e0a887c 100644
 +      [record addPointerEventPath:path];
 +    }
 +    NSError *error = nil;
-+    if (!FBSynthesizeEventFast(record, &error)) {
++    if (!FBSynthesizeEventFastWithTimeout(record, MAX(30.0, (double)chunkLen * step + 15.0), &error)) {
 +      return FBResponseWithUnknownError(error);
 +    }
 +  }
@@ -908,16 +985,40 @@ index 97afb7b..e0a887c 100644
 ++ (id<FBResponsePayload>)handleFastDrag:(FBRouteRequest *)request
 +{
 +  NSDictionary *a = request.arguments ?: @{};
-+  if (nil == a[@"fromX"] || nil == a[@"fromY"] || nil == a[@"toX"] || nil == a[@"toY"]) {
-+    return FBResponseWithStatus([FBCommandStatus invalidArgumentErrorWithMessage:@"'fromX', 'fromY', 'toX' and 'toY' are required" traceback:nil]);
++  double fromX = 0.0;
++  double fromY = 0.0;
++  double toX = 0.0;
++  double toY = 0.0;
++  if (!FBExtractFiniteDouble(a[@"fromX"], &fromX) || !FBExtractFiniteDouble(a[@"fromY"], &fromY)
++      || !FBExtractFiniteDouble(a[@"toX"], &toX) || !FBExtractFiniteDouble(a[@"toY"], &toY)) {
++    return FBResponseWithStatus([FBCommandStatus invalidArgumentErrorWithMessage:@"'fromX', 'fromY', 'toX' and 'toY' are required finite numbers" traceback:nil]);
 +  }
-+  CGPoint from = CGPointMake((CGFloat)[a[@"fromX"] doubleValue], (CGFloat)[a[@"fromY"] doubleValue]);
-+  CGPoint to = CGPointMake((CGFloat)[a[@"toX"] doubleValue], (CGFloat)[a[@"toY"] doubleValue]);
-+  double duration = nil == a[@"duration"] ? 0.12 : [a[@"duration"] doubleValue];
-+  double hold = nil == a[@"hold"] ? 0.0 : [a[@"hold"] doubleValue];
-+  double release = nil == a[@"release"] ? 0.02 : [a[@"release"] doubleValue];
++  double duration = 0.12;
++  if (nil != a[@"duration"]) {
++    if (!FBExtractFiniteDouble(a[@"duration"], &duration)) {
++      return FBResponseWithStatus([FBCommandStatus invalidArgumentErrorWithMessage:@"'duration' must be a finite number" traceback:nil]);
++    }
++    duration = FBClampDouble(duration, 0.01, 60.0);
++  }
++  double hold = 0.0;
++  if (nil != a[@"hold"]) {
++    if (!FBExtractFiniteDouble(a[@"hold"], &hold)) {
++      return FBResponseWithStatus([FBCommandStatus invalidArgumentErrorWithMessage:@"'hold' must be a finite number" traceback:nil]);
++    }
++    hold = FBClampDouble(hold, 0.0, 30.0);
++  }
++  double release = 0.02;
++  if (nil != a[@"release"]) {
++    if (!FBExtractFiniteDouble(a[@"release"], &release)) {
++      return FBResponseWithStatus([FBCommandStatus invalidArgumentErrorWithMessage:@"'release' must be a finite number" traceback:nil]);
++    }
++    release = FBClampDouble(release, 0.0, 30.0);
++  }
++  CGPoint from = CGPointMake((CGFloat)fromX, (CGFloat)fromY);
++  CGPoint to = CGPointMake((CGFloat)toX, (CGFloat)toY);
++  UIInterfaceOrientation orientation = FBFastInterfaceOrientation(request);
 +  XCSynthesizedEventRecord *record = [[XCSynthesizedEventRecord alloc] initWithName:@"wda-turbo fast drag"
-+                                                               interfaceOrientation:UIInterfaceOrientationPortrait];
++                                                               interfaceOrientation:orientation];
 +  XCPointerEventPath *path = [[XCPointerEventPath alloc] initForTouchAtPoint:from offset:0];
 +  [path moveToPoint:to atOffset:hold + duration];
 +  if (release > 0.03) {
@@ -928,7 +1029,7 @@ index 97afb7b..e0a887c 100644
 +  [path liftUpAtOffset:hold + duration + release];
 +  [record addPointerEventPath:path];
 +  NSError *error = nil;
-+  if (!FBSynthesizeEventFast(record, &error)) {
++  if (!FBSynthesizeEventFastWithTimeout(record, MAX(30.0, hold + duration + release + 15.0), &error)) {
 +    return FBResponseWithUnknownError(error);
 +  }
 +  return FBResponseWithOK();
@@ -936,7 +1037,7 @@ index 97afb7b..e0a887c 100644
 +
 +// wda-turbo: synthesize text input via FBSynthesizeEventFast (bypasses FBRunLoopSpinner's
 +// 100 ms sleep in FBTypeText), preserving WDA's default maxTypingFrequency unless overridden.
-+// Body: {"value": "text" | ["t","e","x","t"], "frequency": N (optional)}
++// Body: {"value": "text" | ["t","e","x","t"], "frequency": N (optional), "redact": true (optional)}
 ++ (id<FBResponsePayload>)handleFastKeys:(FBRouteRequest *)request
 +{
 +  NSDictionary *a = request.arguments ?: @{};
@@ -964,15 +1065,18 @@ index 97afb7b..e0a887c 100644
 +      frequency = (unsigned long long)parsed;
 +    }
 +  }
++  id redactArg = a[@"redact"];
++  BOOL shouldRedact = (nil != redactArg && [redactArg respondsToSelector:@selector(boolValue)] && [redactArg boolValue]);
 +  XCSynthesizedEventRecord *record = [[XCSynthesizedEventRecord alloc] initWithName:@"wda-turbo fast keys"];
 +  XCPointerEventPath *path = [[XCPointerEventPath alloc] initForTextInput];
 +  [path typeText:textToType
 +        atOffset:0.0
 +     typingSpeed:frequency
-+    shouldRedact:NO];
++    shouldRedact:shouldRedact];
 +  [record addPointerEventPath:path];
 +  NSError *error = nil;
-+  if (!FBSynthesizeEventFast(record, &error)) {
++  NSTimeInterval synthTimeout = MAX(30.0, ((double)textToType.length / (double)frequency) * 2.0 + 15.0);
++  if (!FBSynthesizeEventFastWithTimeout(record, synthTimeout, &error)) {
 +    return FBResponseWithStatus([FBCommandStatus invalidElementStateErrorWithMessage:error.description ?: @"Failed to synthesize key events"
 +                                                                           traceback:nil]);
 +  }
@@ -982,7 +1086,7 @@ index 97afb7b..e0a887c 100644
  + (id<FBResponsePayload>)handlePinch:(FBRouteRequest *)request
  {
    XCUIElement *element = [self targetFromRequest:request];
-@@ -562,6 +955,11 @@
+@@ -562,6 +1059,11 @@
  }
  
  + (id<FBResponsePayload>)handleGetWindowSize:(FBRouteRequest *)request

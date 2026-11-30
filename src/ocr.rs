@@ -362,7 +362,10 @@ pub fn create_tess_api(psm: i32) -> Result<TessApi> {
             return Err(Error::runtime("TessBaseAPICreate failed"));
         }
         let api = TessApi { ptr, lib: Some(lib), inv_buf: Vec::new(), tag: String::new() };
-        if (lib.init2)(ptr, std::ptr::null(), c"eng".as_ptr(), 1) != 0 {
+        let datapath = crate::config::env_nonempty("TESSDATA_PREFIX")
+            .and_then(|p| std::ffi::CString::new(p).ok());
+        let datapath_ptr = datapath.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+        if (lib.init2)(ptr, datapath_ptr, c"eng".as_ptr(), 1) != 0 {
             return Err(Error::runtime("TessBaseAPIInit2 failed (eng.traineddata missing?)"));
         }
         (lib.set_psm)(ptr, psm as c_int);
@@ -371,15 +374,15 @@ pub fn create_tess_api(psm: i32) -> Result<TessApi> {
     }
 }
 
-/// The model directory `TessBaseAPIInit2(datapath=NULL)` will load, resolved now
+/// The model directory `TessBaseAPIInit2` will load, resolved now
 /// (Python `os.path.realpath(TESSDATA_PREFIX)` or "").
 ///
 /// TESSDATA_PREFIX may be relative; Tesseract resolves it against the process cwd at
 /// init, and the warm daemon switches cwd per request. Keying by the resolved path
 /// means the same relative prefix from two directories selects two engines.
 pub fn tess_model_key() -> String {
-    match std::env::var("TESSDATA_PREFIX") {
-        Ok(p) if !p.is_empty() => std::fs::canonicalize(&p)
+    match crate::config::env("TESSDATA_PREFIX") {
+        Some(p) if !p.is_empty() => std::fs::canonicalize(&p)
             .map(|x| x.to_string_lossy().into_owned())
             .unwrap_or_else(|_| {
                 std::env::current_dir().map(|d| d.join(&p).to_string_lossy().into_owned()).unwrap_or(p)
@@ -397,12 +400,13 @@ pub fn tesseract_tsv_binary(raw: &[u8], w: u32, h: u32, psm: i32, sauvola: bool)
     let img = GrayImage::from_raw(w, h, raw.get(..n).ok_or_else(|| Error::value("OCR buffer smaller than its size"))?.to_vec());
     let bmp = img.encode_bmp();
     let mut cmd = Command::new("tesseract");
+    crate::config::apply_command_env(&mut cmd);
     cmd.args(["stdin", "stdout", "--oem", "1", "--psm", &psm.to_string()]);
     if sauvola {
         cmd.args(["-c", "thresholding_method=2", "-c", "thresholding_kfactor=0.15", "-c", "thresholding_window_size=0.80"]);
     }
     cmd.arg("tsv");
-    if std::env::var_os("OMP_THREAD_LIMIT").is_none() {
+    if crate::config::env_os("OMP_THREAD_LIMIT").is_none() {
         cmd.env("OMP_THREAD_LIMIT", "1");
     }
     let mut child = cmd
@@ -1873,7 +1877,7 @@ pub fn cmd_ocr(client: &mut WdaClient, scale: f64, y0: i64, y1: Option<i64>) -> 
     // Start async cold libtesseract warm-up before ensure_session so dlopen + LSTM init
     // overlap with both session setup and the screenshot round-trip.
     let mut reader = ScreenReader::new(scale, None, 11, true);
-    client.ensure_session(None, true)?;
+    client.ensure_session_no_restart(None, true)?;
     let t0 = clock::real_now();
     let lines = reader.read(client, ReadOpts { y0, y1, ..Default::default() })?;
     let dt = (clock::real_now() - t0) * 1000.0;

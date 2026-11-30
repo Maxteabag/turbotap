@@ -177,6 +177,11 @@ fn test_wda_turbo_patch_structure_and_v3_symbol_hygiene() {
     assert!(!re.is_match(&added_blob), "wda-turbo.patch must not switch on XCUIElementType (fails -Wswitch-enum)");
     // Avoid FBRunLoopSpinner in fast event synthesis code (uses FBSynthesizeEventFast instead).
     assert!(!added_blob.contains("FBRunLoopSpinner"), "wda-turbo.patch added code must not call FBRunLoopSpinner");
+    // Hardened event synthesis: bounded timeout, result checking, device orientation, redaction support.
+    assert!(added_blob.contains("FBSynthesizeEventFastWithTimeout"));
+    assert!(added_blob.contains("FBFastInterfaceOrientation"));
+    assert!(added_blob.contains("shouldRedact:shouldRedact"));
+    assert!(!added_blob.contains("(void)result;"), "FBSynthesizeEventFast must not swallow completion result");
 }
 
 #[test]

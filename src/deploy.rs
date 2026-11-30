@@ -14,7 +14,7 @@ pub(crate) struct PrivateTempDir(PathBuf);
 impl PrivateTempDir {
     pub(crate) fn new(prefix: &str) -> Result<PrivateTempDir> {
         use std::os::unix::fs::DirBuilderExt;
-        let base = std::env::temp_dir();
+        let base = crate::config::temp_dir();
         for attempt in 0..100u32 {
             let p = base.join(format!(
                 "{prefix}{}-{}-{attempt}",
@@ -64,6 +64,7 @@ pub fn run_deploy_script(base_url: &str, udid: &str, device_key: Option<&str>, b
     let tmp = PrivateTempDir::new("turbotap-deploy-")?;
     let (script, patch) = write_assets(tmp.path())?;
     let mut cmd = std::process::Command::new("bash");
+    crate::config::apply_command_env(&mut cmd);
     cmd.arg(&script);
     if !build {
         cmd.arg("--no-build");
@@ -75,7 +76,7 @@ pub fn run_deploy_script(base_url: &str, udid: &str, device_key: Option<&str>, b
     if let Some(k) = device_key.filter(|k| !k.is_empty()) {
         cmd.env("WDA_DEVICE", k);
     }
-    if std::env::var_os("WDA_PATCH").is_none() {
+    if crate::config::env_os("WDA_PATCH").is_none() {
         cmd.env("WDA_PATCH", &patch);
     }
     let status = cmd.status().map_err(|e| Error::Os(format!("bash: {e}")))?;

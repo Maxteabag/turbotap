@@ -668,7 +668,7 @@ pub fn vision_lines(client: &mut WdaClient, screen_pt: (i64, i64), mode: &str, s
 
 /// `turbotap vision-ocr` (L5661-5680).
 pub fn cmd_vision_ocr(client: &mut WdaClient, mode: &str, scale: f64) -> Result<()> {
-    client.ensure_session(None, true)?;
+    client.ensure_session_no_restart(None, true)?;
     let mut reader = ScreenReader::new(1.5, None, 11, false);
     let (w, h) = reader.pt_size(client, false, None)?;
     let t0 = clock::real_now();

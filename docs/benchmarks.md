@@ -1,28 +1,22 @@
 # Benchmarks
 
-Measured on 28 Nov 2026 on a real **iPhone 17, iOS 26.6.2**, over home Wi-Fi from a Linux laptop. The phone was in everyday use (Norwegian UI, real accounts), not a clean lab device. All runs use the Settings app, so every repetition sees the same screens. Times are wall clock in milliseconds: median, fastest–slowest, and the number of runs. Step times come from each flow's own JSON output. Absolute numbers drift with the phone's state (the same full-screen OCR read measured about 346 ms at 05:50 and 420–510 ms at 06:15 that morning), so compare numbers within one table.
+Measured on 28 Nov 2026 on a real **iPhone 17, iOS 26.6.2**, over home Wi-Fi from a Linux laptop using released **v1.6.7**. The phone was in everyday use (real accounts), not a clean lab device. All runs use the Settings app, so every repetition sees the same screens. Times are wall clock in milliseconds: median, fastest–slowest, and the number of runs. Step times come from each flow's own JSON output. Absolute numbers drift with the phone's state (the same full-screen OCR read measured about 346 ms at 05:50 and 420–510 ms at 06:15 that morning), so compare numbers within one table.
 
-Label taps on the v1.6.8 candidate still took longer than on v1.6.1, especially an exact tap immediately after a screen read (1,207 versus 486 ms median).
+## Taps and a whole flow (v1.6.7)
 
-## Taps and a whole flow (v1.6.8 candidate, `7d2e6cd`)
+In v1.6.7, every `tap:` queried `GET /session/:id/alert/text` upfront (+406 ms median), making label taps slower than v1.6.1. On `main`, `/alert/text` is now queried only when SpringBoard is active, when explicitly requested (`alert:*`), or on fallback after normal lookup misses (pending fresh on-device re-measurement).
 
-All three binaries used the same rebuilt runner. Each of eight rounds rotated the version order. A primed tap follows a combined screen and accessibility read in the same flow. Exact unscoped labels can use the cached controls when the image still matches. Regex and region taps resolve the target again.
-
-| v1.6.8 operation | Median (ms) | Range (ms) | Samples |
+| v1.6.7 operation | Median (ms) | Range (ms) | Samples |
 |---|---:|---:|---:|
-| cold · `tap:Generelt` | 1,141 | 1,067–1,269 | 8 |
-| primed · `tap:Generelt` | 1,207 | 1,148–1,406 | 8 |
-| regex cold · `tap:re:^Generelt$` | 1,734 | 1,266–2,275 | 8 |
-| regex primed · `tap:re:^Generelt$` | 1,782 | 1,256–2,253 | 8 |
-| fullflow · `tap:Om@y>380` | 1,349 | 1,270–1,435 | 5 |
-| fullflow · `read:ocr` | 183 | 158–284 | 5 |
-| Settings → General → About → read iOS version | 6,876 | 5,508–15,790 | 5 |
+| `tap:LABEL` (first Settings page tap) | 1,286 | 1,084–3,922 | 16 |
+| `tap:LABEL` (second Settings page tap) | 1,299 | 1,186–1,987 | 13 |
+| Settings → General → About → read iOS version | 5,352 | 4,834–10,442 | 13/16 ok |
 
-The whole flow reached the version read in 5 of 8 attempts. Three stopped at the region tap for About. Step timings count completed steps even if a later step failed. A completed tap alone does not establish that navigation succeeded.
+Step timings count completed steps even if a later step failed. A completed tap alone does not establish that navigation succeeded.
 
 ## Per step
 
-Measured with v1.6.7 on the previous runner. These rows describe that earlier session.
+Measured with v1.6.7.
 
 | Step | What it does | Median | Range | n |
 |---|---|---:|---:|---:|
@@ -66,4 +60,4 @@ All 6 runs found the right answer. Three took 6 model calls (each started with a
 
 ## How to reproduce
 
-The scripts are in [`docs/bench/`](bench/): `bench.sh` (per-step, flow, CLI and daemon rows), `compare.sh` (interleaved runs of several versions), `llm-loop.sh` with `llm-step.py` (the screenshot-per-step loop) and `stats.py` / `cmp-stats.py` (medians and ranges). They expect a configured device named `17` and the Settings app in Norwegian; change the labels for your phone's language. A comparison of v1.6.7 with earlier versions is in [`docs/dev/benchmarks-old-vs-new.md`](dev/benchmarks-old-vs-new.md).
+The scripts are in [`docs/bench/`](bench/): `bench.sh` (per-step, flow, CLI and daemon rows), `compare.sh` (interleaved runs of several versions), `llm-loop.sh` with `llm-step.py` (the screenshot-per-step loop) and `stats.py` / `cmp-stats.py` (medians and ranges). They use your configured `default_device` (override with `DEVICE=<key>`) and English Settings labels by default (override with `LABEL_AIRPLANE`, `LABEL_SEARCH`, `LABEL_GENERAL`, `LABEL_ABOUT`, and `LABEL_VERSION` for other iOS languages). A comparison of v1.6.7 with earlier versions is in [`docs/dev/benchmarks-old-vs-new.md`](dev/benchmarks-old-vs-new.md).
