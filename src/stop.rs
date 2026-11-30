@@ -2,8 +2,11 @@
 //!
 //! `stop_file` in config.json (per device under `devices.<name>.stop_file`, else the
 //! top-level `stop_file`) and `TURBOTAP_STOP_FILE` each name a path on this machine.
-//! While any of them exists, `deploy`, `unlock`, `flow`, `tap-ocr` and `otp-type`
-//! refuse before any WDA request with exit code [`STOP_EXIT`]. Existence is checked
+//! While any of them exists, `deploy`, `unlock`, `flow`, `tap-ocr`, `otp-type`,
+//! `bootstrap` and `recover` refuse before any WDA request with exit code
+//! [`STOP_EXIT`]. Read-only commands (`preflight`, `ocr`, `vision-ocr`, `tree`,
+//! `screenshot`) never auto-restart WDA on the Mac, and `start_wda_on_mac` checks
+//! `stop_file` unconditionally before launching a runner. Existence is checked
 //! with `symlink_metadata` (a dangling symlink counts); any error other than "not
 //! found" refuses too, as does a config.json that cannot be loaded (its stop_file is
 //! unknown) or a `stop_file` that is not a string. `--no-deny` and `--allow-app` do

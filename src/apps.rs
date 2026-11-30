@@ -67,7 +67,9 @@ fn run_capture(cmd: &[String], timeout: f64) -> Result<String> {
         return Err(Error::value("empty command"));
     };
     crate::config::guard_remote(&format!("running {prog}"))?;
-    let mut child = Command::new(prog)
+    let mut command = Command::new(prog);
+    crate::config::apply_command_env(&mut command);
+    let mut child = command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -192,8 +194,9 @@ fn load_apps_indexed(refresh: bool, udid: &str, base_url: &str, cache_dir: &Path
     let mac_host = crate::config::current().mac_host.clone();
     let quoted = py_shlex_quote(udid);
     let remote = format!(
-        "xcrun devicectl device info apps --device {quoted} --include-all-apps \
-         --json-output /tmp/wda-apps.json >/dev/null 2>&1; cat /tmp/wda-apps.json"
+        "tmp=$(mktemp /tmp/wda-apps.XXXXXX) && trap 'rm -f \"$tmp\"' EXIT && \
+         xcrun devicectl device info apps --device {quoted} --include-all-apps \
+         --json-output \"$tmp\" >/dev/null 2>&1 && cat \"$tmp\""
     );
     let out = run_capture(&["ssh".to_string(), mac_host, remote], 30.0)?;
     let parsed: Value = serde_json::from_str(&out).map_err(|e| json_error(&out, e))?;
@@ -215,13 +218,43 @@ fn load_apps_indexed(refresh: bool, udid: &str, base_url: &str, cache_dir: &Path
         .collect();
     std::fs::create_dir_all(cache_dir).map_err(|e| Error::Os(format!("{}: {e}", cache_dir.display())))?;
     let body = serde_json::to_string(&apps).unwrap_or_else(|_| "[]".to_string());
-    std::fs::write(&cache_path, &body).map_err(|e| Error::Os(format!("{}: {e}", cache_path.display())))?;
+    write_atomic(&cache_path, body.as_bytes()).map_err(|e| Error::Os(format!("{}: {e}", cache_path.display())))?;
     // Invalidate rather than caching under a post-write stat: a concurrent writer
     // could atomically replace the file between write() and stat(). The next stable
     // read populates the cache from verified on-disk bytes.
     remove_app_cache(&cache_key);
     let indexed: Arc<Vec<IndexedApp>> = Arc::new(apps.into_iter().map(IndexedApp::from_app).collect());
     Ok(indexed)
+}
+
+/// Write `bytes` to a unique sibling temp file and atomically rename over `dest`.
+fn write_atomic(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let fname = dest.file_name().and_then(|s| s.to_str()).unwrap_or("apps.json");
+    let pid = std::process::id();
+    let (tmp_path, mut file) = loop {
+        let n = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let p = parent.join(format!(".{fname}.{pid}.{n}.tmp"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&p) {
+            Ok(f) => break (p, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_data()?;
+        drop(file);
+        std::fs::rename(&tmp_path, dest)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    res
 }
 
 /// Every app on the phone, cached per device; a refresh queries devicectl over SSH

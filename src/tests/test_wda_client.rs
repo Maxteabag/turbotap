@@ -374,6 +374,10 @@ fn test_fast_keys_turbo_fallback_and_frequency_override() {
     m404.clear_calls();
     c404.fast_keys("z", Some(200));
     assert_eq!(m404.paths(), vec!["/session/test-session-1/wda/keys".to_string()]);
+
+    // Redacted fast_keys sends "redact": true to /wda/fastKeys.
+    c.fast_keys_redacted("secret-otp", None, true);
+    assert_eq!(last_call(&m), call("POST", "/wda/fastKeys", json!({"value": "secret-otp", "redact": true})));
 }
 
 #[test]
@@ -812,6 +816,55 @@ fn test_unlock_fast_ui_and_fast_tap_batch_happy_path() {
     assert_eq!(batch[0]["points"], Value::Array(expected));
     // Zero slow /element or /click calls on the fastUI + fastTapBatch path.
     assert!(lookups_or_clicks(&m).is_empty());
+}
+
+#[test]
+fn test_unlock_uses_dynamic_screen_size_and_registers_passcode_redaction() {
+    use std::os::unix::fs::PermissionsExt;
+    let _c = isolated_cache();
+    let (_s, _g) = skip_sleep();
+    // Place key '0' at y=960 (below the old hardcoded 932 pt height) on a 500x1020 screen.
+    let mut keys = Vec::new();
+    for d in 0..=9 {
+        let y = if d == 0 { 960 } else { 400 + (d / 3) * 90 };
+        keys.push(json!({"type": "Key", "label": d.to_string(), "x": 100 + (d % 3) * 110, "y": y}));
+    }
+    let keypad_ui = json!({
+        "bundleId": "com.apple.springboard",
+        "appName": "SpringBoard",
+        "screen": [500, 1020],
+        "ui": keys,
+    });
+    let unlocked = Arc::new(AtomicBool::new(false));
+    let (u1, u2) = (unlocked.clone(), unlocked.clone());
+    let st = MockState {
+        screen_pt: Seq::one((500, 1020)),
+        fast_ui: Some(Dyn::one(keypad_ui)),
+        ..Default::default()
+    };
+    let (m, mut c) = mk(st);
+    m.set_on_action(move |_, kind, _| {
+        if kind == "tap_batch" {
+            u1.store(true, Ordering::SeqCst);
+        }
+    });
+    m.set_custom_handler(move |_, _, p, _| (p == "/wda/locked").then(|| json!({"value": !u2.load(Ordering::SeqCst)})));
+
+    let redir = crate::testutil::TempDir::new("tt-unlock-redact-");
+    std::fs::set_permissions(redir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let dir_s = redir.path().to_str().unwrap().to_string();
+    let _e = set_env(&[
+        ("WDA_PASSCODE", Some("120456")),
+        ("TURBOTAP_REDACTION_DIR", Some(dir_s.as_str())),
+        ("TURBOTAP_REDACTION_KEY", Some(key)),
+    ]);
+    let _inv = crate::redaction::Invocation::begin();
+    crate::redaction::configure(&m.url, "").unwrap();
+    assert!(c.unlock_phone().unwrap());
+    // Passcode must now be registered in the cross-invocation redaction scope.
+    assert!(crate::redaction::output("leaked 120456 here\n").contains("<redacted>"));
+    assert!(crate::redaction::before_image_export().is_err());
 }
 
 #[test]

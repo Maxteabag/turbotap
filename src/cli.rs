@@ -55,7 +55,15 @@ pub fn run_cli(argv: &[String]) -> i32 {
 
 /// Subcommands that always run in the calling process (never in the daemon).
 pub const DAEMON_LOCAL_CMDS: &[&str] = &["daemon", "install-skill", "deploy", "bootstrap", "recover"];
-const GLOBAL_VALUE_OPTS: &[&str] = &["--url", "--device", "--udid", "--allow-app", "--input"];
+const GLOBAL_VALUE_OPTS: &[&str] = &[
+    "--url",
+    "--device",
+    "--udid",
+    "--allow-app",
+    "--allow-label",
+    "--allow-url-scheme",
+    "--input",
+];
 
 /// `(subcommand, --daemon seen, --no-daemon seen, other option seen)` from the
 /// global options before the subcommand.
@@ -86,7 +94,7 @@ pub fn cli_subcommand(argv: &[String]) -> (Option<String>, bool, bool, bool) {
 /// `TURBOTAP_DAEMON=1`, not `--no-daemon`, and a device subcommand (daemon management,
 /// install-skill, deploy and bare `--help` always run here).
 pub fn daemon_requested(argv: &[String]) -> bool {
-    daemon_requested_env(argv, std::env::var("TURBOTAP_DAEMON").ok().as_deref())
+    daemon_requested_env(argv, crate::config::env("TURBOTAP_DAEMON").as_deref())
 }
 
 /// [`daemon_requested`] with an explicit `TURBOTAP_DAEMON` value.
@@ -134,9 +142,12 @@ fn allow_app_arg() -> Arg {
 }
 
 fn allow_label_arg() -> Arg {
-    Arg::new("allow-label").long("allow-label").value_name("EXACT_LABEL").action(ArgAction::Append).help(
-        "deprecated compatibility option with no effect",
-    )
+    Arg::new("allow-label")
+        .long("allow-label")
+        .value_name("EXACT_LABEL")
+        .action(ArgAction::Append)
+        .hide(true)
+        .help("deprecated compatibility option with no effect")
 }
 
 fn allow_url_scheme_arg() -> Arg {
@@ -431,11 +442,17 @@ fn main_inner(argv: &[String]) -> Result<i32> {
     // resolved for; the host name is not resolved again.
     client.pin_addrs(target.addrs.clone());
     client.set_run_allow(many_values(&m, sm, "allow-app"));
+    if !many_values(&m, sm, "allow-label").is_empty() {
+        crate::errln!("turbotap: warning: --allow-label is deprecated and has no effect");
+    }
     client.set_allow_url_schemes(many_values(&m, sm, "allow-url-scheme"));
     if crate::stop::STOP_CMDS.contains(&cmd) {
         let keys: Vec<&str> = target.dev_key.iter().map(String::as_str).collect();
         // Resolved by the start gate just above (an error there already refused).
         client.stop_paths = crate::stop::paths_for(&keys).unwrap_or_default();
+    } else {
+        // Read-only commands must never SSH to the Mac to restart WDA.
+        client.allow_wda_restart = false;
     }
     client.deny_also = deny_also_values(&m, sm, target.dev_key.as_deref());
     match allowed {
@@ -546,7 +563,7 @@ pub(crate) fn py_os_error(e: &std::io::Error, path: &str) -> Error {
 
 /// L5876.
 pub fn cmd_tree(client: &mut WdaClient) -> Result<()> {
-    client.ensure_session(None, true)?;
+    client.ensure_session_no_restart(None, true)?;
     let t0 = crate::clock::now();
     let res = client.req("GET", &client.spath("/wda/accessibleSource"), None, crate::wda::DEFAULT_TIMEOUT, None);
     let dt = (crate::clock::now() - t0) * 1000.0;
@@ -590,7 +607,7 @@ fn b64decode_lenient(s: &str) -> Result<Vec<u8>> {
 
 /// L5888.
 pub fn cmd_screenshot(client: &mut WdaClient, out: &str) -> Result<()> {
-    client.ensure_session(None, true)?;
+    client.ensure_session_no_restart(None, true)?;
     let t0 = crate::clock::now();
     let res = client.req("GET", "/screenshot", None, crate::wda::DEFAULT_TIMEOUT, None);
     let b64 = json::get(&res, "value");
@@ -627,6 +644,22 @@ pub fn cmd_otp_type(
     client.guard_result(r)
 }
 
+/// Build the SQLite query for `otp-type` using a hex blob literal so `--pattern`
+/// is never interpolated into SQL or remote shell syntax.
+pub(crate) fn otp_sqlite_query(pattern: &str) -> Result<String> {
+    if pattern.contains('\0') {
+        return Err(Error::value("otp-type --pattern must not contain NUL bytes"));
+    }
+    let mut hex = String::with_capacity(pattern.len() * 2);
+    for b in pattern.as_bytes() {
+        use std::fmt::Write;
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(format!(
+        "select ROWID, text from message where text like CAST(X'{hex}' AS TEXT) order by ROWID desc limit 1;\n"
+    ))
+}
+
 fn otp_type_inner(
     client: &mut WdaClient,
     code: Option<&str>,
@@ -637,17 +670,29 @@ fn otp_type_inner(
 ) -> Result<()> {
     let mut code: Option<String> = code.filter(|c| !c.is_empty()).map(String::from);
     if code.is_none() {
-        let q = format!("select ROWID, text from message where text like '{pattern}' order by ROWID desc limit 1");
+        if mac_host.trim().is_empty() || mac_host.starts_with('-') {
+            return Err(Error::value(format!("invalid --mac-host: {}", json::py_repr_str(mac_host))));
+        }
+        let sql = otp_sqlite_query(pattern)?;
         let six = regex::Regex::new(r"\b(\d{6})\b").map_err(|e| Error::runtime(e.to_string()))?;
         let deadline = crate::clock::wall() + timeout;
         while crate::clock::wall() < deadline {
             crate::config::guard_remote("polling Messages over ssh")?;
-            let out = std::process::Command::new("ssh")
+            let mut cmd = std::process::Command::new("ssh");
+            crate::config::apply_command_env(&mut cmd);
+            let mut child = cmd
+                .arg("--")
                 .arg(mac_host)
-                .arg(format!("sqlite3 -readonly ~/Library/Messages/chat.db \"{q}\""))
+                .arg("sqlite3 -readonly \"$HOME/Library/Messages/chat.db\"")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::inherit())
-                .output()
+                .spawn()
                 .map_err(|e| py_os_error(&e, "ssh"))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = std::io::Write::write_all(&mut stdin, sql.as_bytes());
+            }
+            let out = child.wait_with_output().map_err(|e| py_os_error(&e, "ssh"))?;
             if !out.status.success() {
                 // CalledProcessError -> run_cli shows basename(cmd[1]) = the Mac host.
                 let name = std::path::Path::new(mac_host)
@@ -693,7 +738,7 @@ fn otp_type_inner(
     }
     crate::redaction::before_input(&[&code])?;
     for d in code.chars() {
-        let r = client.fast_keys(&d.to_string(), None);
+        let r = client.fast_keys_redacted(&d.to_string(), None, true);
         if r.is_object() && json::truthy(json::get(&r, "error")) {
             return Err(Error::runtime(format!("otp-type failed (error {})", json::py_str(json::get(&r, "error")))));
         }
@@ -721,6 +766,29 @@ mod unit {
         assert_eq!(sm.get_one::<f64>("scale").copied(), Some(2.0));
         let m3 = parse_cli(&s(&["ocr", "--y0", "100", "--y1", "400"])).unwrap();
         assert_eq!(m3.subcommand_name(), Some("ocr"));
+    }
+
+    #[test]
+    fn otp_sqlite_query_hex_encodes_pattern_and_rejects_nul() {
+        let evil = "'; DROP TABLE message; -- $(id) \"`uname`\"";
+        let q = otp_sqlite_query(evil).unwrap();
+        assert!(q.contains("CAST(X'"), "{q}");
+        assert!(!q.contains("DROP TABLE"), "{q}");
+        assert!(!q.contains("$(id)"), "{q}");
+        assert!(!q.contains("uname"), "{q}");
+        assert!(otp_sqlite_query("bad\0pat").is_err());
+    }
+
+    #[test]
+    fn daemon_forwarding_recognizes_all_global_value_options() {
+        let s = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(daemon_requested_env(
+            &s(&["--daemon", "--allow-url-scheme", "myapp", "--allow-app", "com.ex", "flow", "read"]),
+            None
+        ));
+        assert!(daemon_requested_env(&s(&["--daemon", "--allow-url-scheme=myapp", "flow", "read"]), None));
+        assert!(daemon_requested_env(&s(&["--daemon", "--allow-label", "Foo", "flow", "read"]), None));
+        assert!(daemon_requested_env(&s(&["--daemon", "--input", "wda", "preflight"]), None));
     }
 }
 

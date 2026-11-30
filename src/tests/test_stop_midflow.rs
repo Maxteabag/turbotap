@@ -77,6 +77,35 @@ fn stop_during_the_mutation_foreground_check_exits_six_without_input() {
 }
 
 #[test]
+fn readonly_commands_never_auto_restart_wda_and_start_wda_honors_stop_file() {
+    let _cache = isolated_cache();
+    let dir = TempDir::new("tt-stop-readonly-");
+    let stop = dir.path().join("phone.STOP");
+    std::fs::write(&stop, "").unwrap();
+    let home = TempDir::new("tt-stop-ro-home-");
+    let h = home.path().to_str().unwrap().to_string();
+    let sf = stop.to_str().unwrap().to_string();
+    let _env = set_env(&[
+        ("HOME", Some(h.as_str())),
+        ("XDG_STATE_HOME", Some(h.as_str())),
+        ("TURBOTAP_STOP_FILE", Some(sf.as_str())),
+        ("TURBOTAP_DAEMON", None),
+        ("TURBOTAP_TIMINGS", Some("0")),
+        ("WDA_URL", None),
+        ("WDA_DEVICE", None),
+        ("TURBOTAP_TEST_ALLOW_REMOTE", Some("1")),
+    ]);
+    // Unreachable port: preflight must fail with WDA unreachable, never try to restart WDA.
+    let mut client = crate::wda::WdaClient::new("http://127.0.0.1:1", "", None);
+    let err = crate::wda::preflight_value(&mut client, true).unwrap_err().to_string();
+    assert!(err.contains("WDA unreachable"), "preflight tried to restart WDA: {err}");
+    // Direct start_wda_on_mac must refuse unconditionally when a stop file exists.
+    let err = client.start_wda_on_mac(false).unwrap_err().to_string();
+    assert!(err.contains("stop file") && err.contains("exists"), "{err}");
+    assert!(crate::stop::take_stopped());
+}
+
+#[test]
 fn stop_during_foreground_lookup_blocks_raw_and_typed_sends_and_presend_retries() {
     let _cache = isolated_cache();
     for (entry, retry) in [("json", true), ("raw", false), ("bytes", false), ("typed", false)] {

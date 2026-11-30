@@ -736,6 +736,10 @@ pub struct WdaClient {
     /// Stop files re-checked before every input request (set by the CLI for commands
     /// that touch the phone): a stop file created mid-run stops the next input.
     pub stop_paths: Vec<std::path::PathBuf>,
+    /// Whether `ensure_session` may SSH to the Mac host to restart WDA when `/status`
+    /// is unreachable. Read-only commands (`preflight`, `ocr`, `vision-ocr`, `tree`,
+    /// `screenshot`) disable this so they never mutate the phone or Mac.
+    pub allow_wda_restart: bool,
     /// Caller-provided label patterns refused on top of the active --deny
     /// (`--deny-also`, config `deny_also`); compiled by the flow.
     pub deny_also: Vec<String>,
@@ -820,6 +824,7 @@ impl WdaClient {
             stats: ReqStats::default(),
             req_kinds: std::collections::BTreeMap::new(),
             stop_paths: Vec::new(),
+            allow_wda_restart: true,
             deny_also: Vec::new(),
             last_foreground: None,
             base_url,
@@ -2704,17 +2709,43 @@ impl WdaClient {
         )
     }
 
-    /// Python `ensure_session` (L485-527): /status (ping + restart WDA on the Mac when
-    /// unreachable), create a session if needed, apply fast `/appium/settings` once
-    /// per session per [`crate::config::SESSION_SETTINGS_TTL`].
+    /// Platform-appropriate `-W` timeout argument for 2 seconds: BSD/macOS `ping`
+    /// interprets `-W` in milliseconds (`2000`), while Linux `iputils-ping` uses seconds (`2`).
+    pub(crate) fn ping_timeout_arg() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "2000"
+        } else {
+            "2"
+        }
+    }
+
+    /// Python `ensure_session` (L485-527): /status (ping + optional restart WDA on the
+    /// Mac when unreachable and `self.allow_wda_restart` is true), create a session if
+    /// needed, apply fast `/appium/settings` once per session per
+    /// [`crate::config::SESSION_SETTINGS_TTL`].
     pub fn ensure_session(&mut self, bundle_id: Option<&str>, apply_fast_settings: bool) -> Result<Option<String>> {
+        self.ensure_session_inner(bundle_id, apply_fast_settings, self.allow_wda_restart)
+    }
+
+    /// Read-only variant of [`Self::ensure_session`] that never restarts WDA on the Mac.
+    pub fn ensure_session_no_restart(&mut self, bundle_id: Option<&str>, apply_fast_settings: bool) -> Result<Option<String>> {
+        self.ensure_session_inner(bundle_id, apply_fast_settings, false)
+    }
+
+    fn ensure_session_inner(
+        &mut self,
+        bundle_id: Option<&str>,
+        apply_fast_settings: bool,
+        allow_restart: bool,
+    ) -> Result<Option<String>> {
         let mut st = self.fetch_status_typed(4.0);
         if matches!(st, StatusFetch::Err(_)) {
             // Wake idle iOS Wi-Fi with one ICMP ping before assuming WDA died.
             let (host, _) = parse_host_port(&self.base_url);
-            if !host.is_empty() {
-                std::process::Command::new("ping")
-                    .args(["-c", "1", "-W", "2", host.as_str()])
+            if !host.is_empty() && !host.starts_with('-') {
+                let mut cmd = std::process::Command::new("ping");
+                crate::config::apply_command_env(&mut cmd);
+                cmd.args(["-c", "1", "-W", Self::ping_timeout_arg(), host.as_str()])
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
@@ -2723,7 +2754,10 @@ impl WdaClient {
                 st = self.fetch_status_typed(6.0);
             }
         }
-        if matches!(st, StatusFetch::Err(_)) {
+        if let StatusFetch::Err(err_val) = st {
+            if !allow_restart {
+                return Err(Error::runtime(format!("WDA unreachable at {}: {}", self.base_url, json::py_repr(&err_val))));
+            }
             crate::errln!("WDA not responding; restarting WebDriverAgentRunner on the Mac host...");
             self.start_wda_on_mac(false)?;
             st = self.fetch_status_typed(8.0);
@@ -2770,8 +2804,14 @@ impl WdaClient {
     }
 
     /// Python `start_wda_on_mac` (L529-541) using the embedded deploy script + patch
-    /// ([`crate::deploy`]).
+    /// ([`crate::deploy`]). Unconditionally enforces `stop_file` before touching the Mac.
     pub fn start_wda_on_mac(&mut self, build: bool) -> Result<()> {
+        self.stop_check().map_err(Error::runtime)?;
+        let keys: Vec<&str> = self.device_key.iter().map(String::as_str).collect();
+        if let Some(msg) = crate::stop::refusal("deploy", &keys) {
+            crate::stop::mark_stopped();
+            return Err(Error::runtime(msg));
+        }
         crate::deploy::run_deploy_script(&self.base_url, &self.udid, self.device_key.as_deref(), build)
     }
 
@@ -2938,12 +2978,22 @@ impl WdaClient {
     /// L676-701. `/wda/fastKeys` (wda-turbo v3+), stock `/wda/keys` only on a
     /// 404 identifying a missing route. Other failures may follow a partial write.
     pub fn fast_keys(&mut self, text: &str, frequency: Option<i64>) -> Value {
-        self.fast_keys_timeout(text, frequency, DEFAULT_TIMEOUT)
+        self.fast_keys_timeout_redacted(text, frequency, DEFAULT_TIMEOUT, false)
+    }
+
+    /// [`WdaClient::fast_keys`] with optional on-device XCTest log redaction (`"redact": true`).
+    pub fn fast_keys_redacted(&mut self, text: &str, frequency: Option<i64>, redact: bool) -> Value {
+        self.fast_keys_timeout_redacted(text, frequency, DEFAULT_TIMEOUT, redact)
     }
 
     /// [`WdaClient::fast_keys`] with a request timeout sized for long text (XCTest
     /// types every character inside one request, at `frequency` per second).
     pub fn fast_keys_timeout(&mut self, text: &str, frequency: Option<i64>, timeout: f64) -> Value {
+        self.fast_keys_timeout_redacted(text, frequency, timeout, false)
+    }
+
+    /// [`WdaClient::fast_keys_timeout`] with optional on-device XCTest redaction (`"redact": true`).
+    pub fn fast_keys_timeout_redacted(&mut self, text: &str, frequency: Option<i64>, timeout: f64, redact: bool) -> Value {
         let freq = match frequency {
             Some(f) if f != 0 => Some(f),
             _ => crate::config::typing_freq(),
@@ -2952,6 +3002,9 @@ impl WdaClient {
             let mut body = j!({"value": text});
             if let Some(f) = freq {
                 body["frequency"] = j!(f);
+            }
+            if redact {
+                body["redact"] = j!(true);
             }
             let r = self.req_2xx("POST", "/wda/fastKeys", Some(&body), timeout, None);
             if !r.is_object() {
@@ -3156,16 +3209,52 @@ impl WdaClient {
         r
     }
 
+    /// Current screen size in points from session cache or `/window/size`,
+    /// falling back to [`crate::ui::DEFAULT_SCREEN`] if unavailable.
+    pub(crate) fn screen_pt_or_default(&mut self) -> (i64, i64) {
+        let cached = self.load_session_cache_arc();
+        if cached.get("base_url").and_then(Value::as_str) == Some(self.base_url.as_str())
+            && cached.get("sid").and_then(Value::as_str) == self.sid.as_deref()
+        {
+            if let Some(arr) = cached.get("screen_pt").and_then(Value::as_array) {
+                if arr.len() == 2 {
+                    if let (Some(w), Some(h)) = (py_int(&arr[0]), py_int(&arr[1])) {
+                        if w > 0 && h > 0 {
+                            return (w, h);
+                        }
+                    }
+                }
+            }
+        }
+        let path = self.spath("/window/size");
+        if let TypedHttpResult::Ok(ws) = self.req_typed_with_deadline("GET", &path, 4.0, None, |b| {
+            serde_json::from_slice::<RawWindowSizeResp>(b)
+        }) {
+            if let (Some(w), Some(h)) = (py_int(&ws.width), py_int(&ws.height)) {
+                if w > 0 && h > 0 {
+                    let mut upd = serde_json::Map::new();
+                    upd.insert("screen_pt".into(), j!([w, h]));
+                    self.save_session_cache(upd);
+                    return (w, h);
+                }
+            }
+        }
+        crate::ui::DEFAULT_SCREEN
+    }
+
     fn unlock_phone_inner(&mut self) -> Result<bool> {
         self.ensure_session(None, false)?;
         if !self.confirm_locked_state(0)? {
             return Ok(false);
         }
-        let passcode: Vec<char> = crate::config::get_passcode()?.chars().collect();
+        let passcode_str = crate::config::get_passcode()?;
+        crate::redaction::before_input(&[&passcode_str])?;
+        let passcode: Vec<char> = passcode_str.chars().collect();
         self.press_home();
         let mut key_map: Option<HashMap<char, (i64, i64)>> = None;
         let mut second_home_sent = false;
         if self.turbo != Some(false) && self.fast_ui != Some(false) {
+            let screen_pt = self.screen_pt_or_default();
             let t0 = clock::now();
             let mut virtual_elapsed = 0.0_f64;
             let poll_max = 5.0;
@@ -3180,7 +3269,7 @@ impl WdaClient {
                     second_home_sent = true;
                 }
                 let (ctl, _, bundle_id) =
-                    crate::ui::fetch_ui_controls_full(self, (430, 932), false, None, 0, false, Some(rem.min(1.5)));
+                    crate::ui::fetch_ui_controls_full(self, screen_pt, false, None, 0, false, Some(rem.min(1.5)));
                 match ctl {
                     Some(ctl) if bundle_id == SPRINGBOARD => {
                         let mut km: HashMap<char, (i64, i64)> = HashMap::new();
@@ -3427,7 +3516,7 @@ pub fn fast_preflight(client: &mut WdaClient, sid: &str) -> Option<(bool, String
 /// can read it without capturing stdout.
 pub fn preflight_value(client: &mut WdaClient, stock: bool) -> Result<Value> {
     let t0 = clock::now();
-    let sid = client.ensure_session(None, true)?;
+    let sid = client.ensure_session_no_restart(None, true)?;
     let mut snapshot = None;
     if let Some(s) = sid.as_deref().filter(|s| !s.is_empty()) {
         if !stock && client.turbo != Some(false) {
