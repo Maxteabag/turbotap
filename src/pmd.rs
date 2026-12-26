@@ -362,39 +362,32 @@ pub(crate) fn run_bounded(argv: &[String], stdin: Option<&[u8]>, timeout: f64) -
         // A short write (child exited early) shows up as a failed exit below.
         let _ = w.write_all(bytes);
     }
-    let mut out = child.stdout.take();
-    let mut err = child.stderr.take();
-    let r_out = crate::clock::spawn(move || {
-        let mut b = Vec::new();
-        if let Some(s) = out.as_mut() {
-            let _ = s.read_to_end(&mut b);
-        }
-        b
-    });
-    let r_err = crate::clock::spawn(move || {
-        let mut b = Vec::new();
-        if let Some(s) = err.as_mut() {
-            let _ = s.take(64 * 1024).read_to_end(&mut b);
-        }
-        b
-    });
+    let r_out = crate::config::read_pipe(child.stdout.take());
+    let r_err = crate::config::read_pipe(child.stderr.take().map(|s| s.take(64 * 1024)));
+    // SAFETY: plain kill(2) on the group this child leads.
+    let kill_group = |pid: u32| unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+    let timed_out = || format!("timed out after {timeout:.1} s");
     let deadline = crate::clock::real_now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) if crate::clock::real_now() < deadline => crate::clock::real_sleep(0.02),
             _ => {
-                // SAFETY: plain kill(2) on the group this child leads.
-                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+                kill_group(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
-                // The readers end when the last pipe writer dies; never wait for them here.
-                drop((r_out, r_err));
-                return Err(format!("timed out after {timeout:.1} s"));
+                return Err(timed_out());
             }
         }
     };
-    Ok(Ran { code: status.code(), stdout: r_out.join().unwrap_or_default(), stderr: r_err.join().unwrap_or_default() })
+    let (Some(stdout), Some(stderr)) =
+        (crate::config::pipe_bytes(&r_out, deadline), crate::config::pipe_bytes(&r_err, deadline))
+    else {
+        // The child is gone but something in its group still holds a pipe.
+        kill_group(child.id());
+        return Err(timed_out());
+    };
+    Ok(Ran { code: status.code(), stdout, stderr })
 }
 
 /// The last meaningful stderr line (rich box drawing stripped), capped.

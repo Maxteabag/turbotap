@@ -660,6 +660,30 @@ pub(crate) fn otp_sqlite_query(pattern: &str) -> Result<String> {
     ))
 }
 
+/// The least time one `otp-type` ssh lookup gets, however little of `--timeout` is left.
+const OTP_POLL_MIN_S: f64 = if cfg!(test) { 0.5 } else { 5.0 };
+
+/// `child`'s exit status and stdout, or None (child killed) when it has not finished
+/// within `limit` real seconds.
+fn wait_output(
+    child: &mut std::process::Child,
+    limit: f64,
+) -> std::io::Result<Option<(std::process::ExitStatus, Vec<u8>)>> {
+    let deadline = crate::clock::real_now() + limit;
+    let reader = crate::config::read_pipe(child.stdout.take());
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(crate::config::pipe_bytes(&reader, deadline).map(|out| (status, out)));
+        }
+        if crate::clock::real_now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        crate::clock::real_sleep(0.02);
+    }
+}
+
 fn otp_type_inner(
     client: &mut WdaClient,
     code: Option<&str>,
@@ -692,16 +716,20 @@ fn otp_type_inner(
             if let Some(mut stdin) = child.stdin.take() {
                 let _ = std::io::Write::write_all(&mut stdin, sql.as_bytes());
             }
-            let out = child.wait_with_output().map_err(|e| py_os_error(&e, "ssh"))?;
-            if !out.status.success() {
+            // A lookup already under way gets a few seconds past --timeout, a hung ssh no more.
+            let limit = (deadline - crate::clock::wall()).max(OTP_POLL_MIN_S);
+            let Some((status, stdout)) = wait_output(&mut child, limit).map_err(|e| py_os_error(&e, "ssh"))? else {
+                return Err(Error::timeout(format!("otp-type: ssh to {mac_host} did not answer within {limit:.0} s")));
+            };
+            if !status.success() {
                 // CalledProcessError -> run_cli shows basename(cmd[1]) = the Mac host.
                 let name = std::path::Path::new(mac_host)
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| mac_host.to_string());
-                return Err(Error::Subprocess { cmd: name, code: crate::deploy::exit_code_of(out.status) });
+                return Err(Error::Subprocess { cmd: name, code: crate::deploy::exit_code_of(status) });
             }
-            let row = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let row = String::from_utf8_lossy(&stdout).trim().to_string();
             if !row.is_empty() {
                 let (rowid_str, text) = row.split_once('|').unwrap_or((row.as_str(), ""));
                 let rowid: i64 = rowid_str.trim().parse().map_err(|_| {

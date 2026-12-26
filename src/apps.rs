@@ -60,8 +60,7 @@ fn json_error(out: &str, e: serde_json::Error) -> Error {
 }
 
 /// `subprocess.run(cmd, capture_output=True, text=True, timeout=...)` -> stdout.
-fn run_capture(cmd: &[String], timeout: f64) -> Result<String> {
-    use std::io::Read;
+pub(crate) fn run_capture(cmd: &[String], timeout: f64) -> Result<String> {
     use std::process::{Command, Stdio};
     let Some((prog, args)) = cmd.split_first() else {
         return Err(Error::value("empty command"));
@@ -81,14 +80,11 @@ fn run_capture(cmd: &[String], timeout: f64) -> Result<String> {
             let msg = msg.trim_end_matches(&format!(" (os error {code})")).to_string();
             Error::Os(format!("[Errno {code}] {msg}: {}", json::py_repr_str(prog)))
         })?;
-    let mut stdout = child.stdout.take();
-    let reader = crate::clock::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(s) = stdout.as_mut() {
-            let _ = s.read_to_end(&mut buf);
-        }
-        buf
-    });
+    let reader = crate::config::read_pipe(child.stdout.take());
+    let timed_out = || {
+        let shown = format!("[{}]", cmd.iter().map(|s| json::py_repr_str(s)).collect::<Vec<_>>().join(", "));
+        Error::timeout(format!("Command '{shown}' timed out after {} seconds", json::py_float(timeout).trim_end_matches(".0")))
+    };
     // Subprocess timeouts are real time (an external process), not the flow clock.
     let deadline = crate::clock::real_now() + timeout;
     loop {
@@ -98,15 +94,11 @@ fn run_capture(cmd: &[String], timeout: f64) -> Result<String> {
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let shown = format!("[{}]", cmd.iter().map(|s| json::py_repr_str(s)).collect::<Vec<_>>().join(", "));
-                return Err(Error::timeout(format!(
-                    "Command '{shown}' timed out after {} seconds",
-                    json::py_float(timeout).trim_end_matches(".0")
-                )));
+                return Err(timed_out());
             }
         }
     }
-    let buf = reader.join().unwrap_or_default();
+    let buf = crate::config::pipe_bytes(&reader, deadline).ok_or_else(timed_out)?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 

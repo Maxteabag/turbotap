@@ -570,6 +570,32 @@ pub fn no_url_error() -> Error {
     ))
 }
 
+/// Read a child's pipe to its end on another thread. A background process the child
+/// left behind can hold the pipe open long after the child exits, so callers take the
+/// bytes with [`pipe_bytes`] and a deadline instead of joining the thread.
+pub(crate) fn read_pipe<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::clock::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        let _ = tx.send(buf);
+    });
+    rx
+}
+
+/// The bytes of a [`read_pipe`] reader, or None when the pipe is still open at
+/// `deadline` ([`crate::clock::real_now`] time).
+pub(crate) fn pipe_bytes(reader: &std::sync::mpsc::Receiver<Vec<u8>>, deadline: f64) -> Option<Vec<u8>> {
+    let left = (deadline - crate::clock::real_now()).max(0.0);
+    match reader.recv_timeout(std::time::Duration::from_secs_f64(left)) {
+        Ok(b) => Some(b),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Some(Vec::new()),
+    }
+}
+
 /// Run a shell-split credential command and return its stdout (Python
 /// `subprocess.check_output(shlex.split(cmd), text=True)`).
 ///
@@ -582,7 +608,6 @@ pub fn check_output(cmd: &str) -> Result<String> {
 
 /// [`check_output`] that kills the helper and fails once `timeout` seconds pass.
 pub fn check_output_bounded(cmd: &str, timeout: Option<f64>) -> Result<String> {
-    use std::io::Read;
     use std::os::unix::process::ExitStatusExt;
     let parts = shlex::split(cmd).ok_or_else(|| Error::value("cannot parse the credential command (unbalanced quotes?)"))?;
     let Some((prog, args)) = parts.split_first() else {
@@ -599,32 +624,28 @@ pub fn check_output_bounded(cmd: &str, timeout: Option<f64>) -> Result<String> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| Error::runtime(format!("credential helper could not be started ({:?})", e.kind())))?;
-    let mut stdout = child.stdout.take();
-    let reader = crate::clock::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(s) = stdout.as_mut() {
-            let _ = s.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let status = match timeout {
+    let reader = read_pipe(child.stdout.take());
+    let deadline = timeout.map(|t| crate::clock::real_now() + t);
+    let timed_out = || Error::timeout(format!("credential helper timed out after {:.0} s", timeout.unwrap_or_default()));
+    let status = match deadline {
         None => child.wait().map_err(|e| Error::runtime(format!("credential helper failed ({:?})", e.kind())))?,
-        Some(t) => {
-            let deadline = crate::clock::real_now() + t;
-            loop {
-                match child.try_wait() {
-                    Ok(Some(st)) => break st,
-                    Ok(None) if crate::clock::real_now() < deadline => crate::clock::real_sleep(0.02),
-                    _ => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(Error::timeout(format!("credential helper timed out after {t:.0} s")));
-                    }
+        Some(deadline) => loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) if crate::clock::real_now() < deadline => crate::clock::real_sleep(0.02),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(timed_out());
                 }
             }
-        }
+        },
     };
-    let out = reader.join().unwrap_or_default();
+    let out = match deadline {
+        None => reader.recv().unwrap_or_default(),
+        // Never hand on what may be half a secret.
+        Some(deadline) => pipe_bytes(&reader, deadline).ok_or_else(timed_out)?,
+    };
     if !status.success() {
         return Err(Error::runtime(match (status.code(), status.signal()) {
             (Some(code), _) => format!("credential helper failed (exit {code})"),
