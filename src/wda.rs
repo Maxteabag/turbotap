@@ -419,6 +419,10 @@ fn parse_status_line(line: &[u8]) -> std::io::Result<u16> {
     parse_u16_ascii(&rest[..sp2]).ok_or_else(|| bad("bad status code"))
 }
 
+/// The largest response body accepted. Screenshots and accessibility trees stay far
+/// below it; a corrupt length must fail the request, not abort the process allocating.
+const MAX_BODY: usize = 256 * 1024 * 1024;
+
 fn read_response_into_buf(
     r: &mut BufReader<TcpStream>,
     method: &str,
@@ -492,6 +496,9 @@ fn read_response_into_buf(
                     break;
                 }
                 let start = body.len();
+                if size > MAX_BODY - start {
+                    return Err(bad("response body too large"));
+                }
                 body.resize(start + size, 0);
                 if r.buffer().len() < size {
                     set_quickack(r.get_ref());
@@ -500,6 +507,9 @@ fn read_response_into_buf(
                 let _ = read_line_into(r, line_buf)?;
             }
         } else if let Some(len) = content_length {
+            if len > MAX_BODY {
+                return Err(bad("response body too large"));
+            }
             if r.buffer().len() < len {
                 set_quickack(r.get_ref());
             }
@@ -1323,9 +1333,12 @@ impl WdaClient {
             }
         }
         let body = json::dumps_map(cur);
-        let tmp = PathBuf::from(format!("{}.{}.tmp", path.display(), std::process::id()));
-        if std::fs::write(&tmp, &body).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+        // Unique per write: daemon threads share this process id.
+        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = PathBuf::from(format!("{}.{}.{n}.tmp", path.display(), std::process::id()));
+        if std::fs::write(&tmp, &body).and_then(|()| std::fs::rename(&tmp, &path)).is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
         // Always invalidate after writing rather than pinning a post-write stat;
         // the next stable read populates SESSION_CACHE from verified on-disk bytes.
@@ -2745,12 +2758,13 @@ impl WdaClient {
             if !host.is_empty() && !host.starts_with('-') {
                 let mut cmd = std::process::Command::new("ping");
                 crate::config::apply_command_env(&mut cmd);
-                cmd.args(["-c", "1", "-W", Self::ping_timeout_arg(), host.as_str()])
+                // Best effort: without a ping binary the second status check still decides.
+                let _ = cmd
+                    .args(["-c", "1", "-W", Self::ping_timeout_arg(), host.as_str()])
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
-                    .status()
-                    .map_err(|e| Error::Os(format!("{}: 'ping'", py_os_error(&e))))?;
+                    .status();
                 st = self.fetch_status_typed(6.0);
             }
         }
