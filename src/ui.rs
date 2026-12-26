@@ -1254,7 +1254,7 @@ enum FastUiBytesOutcome {
 }
 
 fn parse_fast_ui_bytes(bytes: &[u8], screen: (i64, i64)) -> Result<FastUiBytesOutcome, serde_json::Error> {
-    let env: FastUiEnvelope<'_> = serde_json::from_slice(bytes)?;
+    let env: FastUiEnvelope<'_> = crate::json::from_wda(bytes)?;
     match env {
         FastUiEnvelope::NotObject => Ok(FastUiBytesOutcome::Unsupported),
         FastUiEnvelope::Object { ui, app_name, bundle_id, screen: payload_screen, has_keyboard, keyboard_rect, error } => {
@@ -1562,7 +1562,7 @@ impl<'de> Deserialize<'de> for SourceEnvelope<'de> {
 }
 
 fn parse_source_bytes(bytes: &[u8], screen: (i64, i64), text: bool) -> Result<Option<(Vec<Control>, String)>, serde_json::Error> {
-    let SourceEnvelope(Some(root)) = serde_json::from_slice(bytes)? else {
+    let SourceEnvelope(Some(root)) = crate::json::from_wda(bytes)? else {
         return Ok(None);
     };
     // Stock WDA may return an object without a tree, such as an error value.

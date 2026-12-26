@@ -19,7 +19,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_TIMEOUT: f64 = 25.0;
 pub const SPRINGBOARD: &str = "com.apple.springboard";
@@ -43,16 +43,46 @@ pub struct HttpResponse {
 
 const MAX_RETAINED_BODY_CAP: usize = 256 * 1024;
 
+/// Longest socket timeout: `Duration` and the socket API reject far larger values.
+const MAX_TIMEOUT: Duration = Duration::from_secs(86_400);
+
+fn timeout_duration(secs: f64) -> Duration {
+    Duration::try_from_secs_f64(secs.max(0.001)).map_or(MAX_TIMEOUT, |d| d.min(MAX_TIMEOUT))
+}
+
+/// The socket as the response reader sees it. A socket timeout covers one read, so a
+/// server that keeps trickling bytes would outlast a step's deadline; with `end` set,
+/// every read gets only the time that is left.
+struct Wire {
+    stream: TcpStream,
+    end: Option<Instant>,
+}
+
+impl Read for Wire {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(end) = self.end {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            self.stream.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
+        }
+        self.stream.read(buf)
+    }
+}
+
 /// A keep-alive HTTP/1.1 connection (Python `http.client.HTTPConnection`).
 pub struct Conn {
     pub host: String,
     pub port: u16,
     host_hdr: String,
-    reader: Option<BufReader<TcpStream>>,
+    reader: Option<BufReader<Wire>>,
     last_timeout: Option<Duration>,
     req_buf: Vec<u8>,
     line_buf: Vec<u8>,
     body_buf: Vec<u8>,
+    /// Length of the last body read into `body_buf` (which is dropped when large).
+    last_body_len: usize,
 }
 
 impl Conn {
@@ -67,6 +97,7 @@ impl Conn {
             req_buf: Vec::with_capacity(512),
             line_buf: Vec::with_capacity(256),
             body_buf: Vec::with_capacity(4096),
+            last_body_len: 0,
         }
     }
 
@@ -76,7 +107,7 @@ impl Conn {
 
     /// The address this connection is connected to.
     pub fn peer_addr(&self) -> Option<std::net::SocketAddr> {
-        self.reader.as_ref().and_then(|r| r.get_ref().peer_addr().ok())
+        self.reader.as_ref().and_then(|r| r.get_ref().stream.peer_addr().ok())
     }
 
     pub fn close(&mut self) {
@@ -91,14 +122,14 @@ impl Conn {
 
     /// Connect to the first reachable address of `addrs` (no name resolution).
     pub fn connect_to(&mut self, addrs: &[std::net::SocketAddr], timeout: f64) -> std::io::Result<()> {
-        let to = Duration::from_secs_f64(timeout.max(0.001));
+        let to = timeout_duration(timeout);
         let mut last_err = None;
         for &addr in addrs {
             match TcpStream::connect_timeout(&addr, to) {
                 Ok(s) => {
                     let _ = s.set_nodelay(true);
                     set_quickack(&s);
-                    self.reader = Some(BufReader::with_capacity(64 * 1024, s));
+                    self.reader = Some(BufReader::with_capacity(64 * 1024, Wire { stream: s, end: None }));
                     self.last_timeout = None;
                     return Ok(());
                 }
@@ -109,14 +140,26 @@ impl Conn {
     }
 
     pub fn set_timeout(&mut self, timeout: f64) {
-        let to = Duration::from_secs_f64(timeout.max(0.001));
+        let to = timeout_duration(timeout);
         if self.last_timeout == Some(to) {
             return;
         }
         if let Some(r) = self.reader.as_mut() {
-            let _ = r.get_mut().set_read_timeout(Some(to));
-            let _ = r.get_mut().set_write_timeout(Some(to));
+            let _ = r.get_ref().stream.set_read_timeout(Some(to));
+            let _ = r.get_ref().stream.set_write_timeout(Some(to));
             self.last_timeout = Some(to);
+        }
+    }
+
+    /// End the next response at `end` however it arrives, or (None) let the timeout
+    /// cover each read on its own, so a large slow download can finish.
+    fn limit_response(&mut self, end: Option<Instant>) {
+        if let Some(r) = self.reader.as_mut() {
+            if r.get_ref().end.is_some() {
+                // The bounded reads changed the socket's timeout.
+                self.last_timeout = None;
+            }
+            r.get_mut().end = end;
         }
     }
 
@@ -128,7 +171,7 @@ impl Conn {
             return false;
         }
         use std::os::fd::AsRawFd;
-        let mut pfd = libc::pollfd { fd: r.get_ref().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let mut pfd = libc::pollfd { fd: r.get_ref().stream.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         // SAFETY: one valid pollfd, zero timeout.
         let n = unsafe { libc::poll(&mut pfd, 1, 0) };
         n == 0
@@ -180,17 +223,17 @@ impl Conn {
         }
         self.req_buf.extend_from_slice(b"\r\n");
         match body {
-            None => r.get_mut().write_all(&self.req_buf)?,
+            None => r.get_mut().stream.write_all(&self.req_buf)?,
             Some(b) if b.len() <= 16_384 => {
                 self.req_buf.extend_from_slice(b);
-                r.get_mut().write_all(&self.req_buf)?;
+                r.get_mut().stream.write_all(&self.req_buf)?;
             }
-            Some(b) => write_all_pair(r.get_mut(), &self.req_buf, b)?,
+            Some(b) => write_all_pair(&mut r.get_mut().stream, &self.req_buf, b)?,
         }
         // Re-arm TCP_QUICKACK on Linux before reading: prevents 40 ms delayed-ACK
         // stalls when a keep-alive server (e.g. WDA/GCDAsyncSocket) writes response
         // headers and body in separate segments without TCP_NODELAY.
-        set_quickack(r.get_ref());
+        set_quickack(&r.get_ref().stream);
         Ok(())
     }
 
@@ -231,6 +274,7 @@ impl Conn {
         self.write_request(method, path, body, headers)?;
         let r = self.reader.as_mut().expect("connected after write_request");
         let (status, _, close) = read_response_into_buf(r, method, &mut self.line_buf, &mut self.body_buf, false)?;
+        self.last_body_len = self.body_buf.len();
         if close {
             self.reader = None;
             self.last_timeout = None;
@@ -391,9 +435,15 @@ fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
 }
 
-fn read_line_into<'a>(r: &mut BufReader<TcpStream>, buf: &'a mut Vec<u8>) -> std::io::Result<&'a [u8]> {
+/// Longest status, header or chunk-size line (Python http.client's limit).
+const MAX_LINE: usize = 65_536;
+
+fn read_line_into<'a>(r: &mut BufReader<Wire>, buf: &'a mut Vec<u8>) -> std::io::Result<&'a [u8]> {
     buf.clear();
-    let n = r.read_until(b'\n', buf)?;
+    let n = r.by_ref().take(MAX_LINE as u64 + 1).read_until(b'\n', buf)?;
+    if n > MAX_LINE {
+        return Err(bad("response line too long"));
+    }
     if n == 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
@@ -423,8 +473,17 @@ fn parse_status_line(line: &[u8]) -> std::io::Result<u16> {
 /// below it; a corrupt length must fail the request, not abort the process allocating.
 const MAX_BODY: usize = 256 * 1024 * 1024;
 
+/// Read a body without a length to the end of the connection, `max` bytes at most.
+fn read_unsized_body(r: &mut impl Read, body: &mut Vec<u8>, max: usize) -> std::io::Result<()> {
+    r.take(max as u64 + 1).read_to_end(body)?;
+    if body.len() > max {
+        return Err(bad("response body too large"));
+    }
+    Ok(())
+}
+
 fn read_response_into_buf(
-    r: &mut BufReader<TcpStream>,
+    r: &mut BufReader<Wire>,
     method: &str,
     line_buf: &mut Vec<u8>,
     body: &mut Vec<u8>,
@@ -481,7 +540,7 @@ fn read_response_into_buf(
         if chunked {
             loop {
                 if r.buffer().is_empty() {
-                    set_quickack(r.get_ref());
+                    set_quickack(&r.get_ref().stream);
                 }
                 let size_line = read_line_into(r, line_buf)?;
                 let semi = size_line.iter().position(|&b| b == b';').unwrap_or(size_line.len());
@@ -501,7 +560,7 @@ fn read_response_into_buf(
                 }
                 body.resize(start + size, 0);
                 if r.buffer().len() < size {
-                    set_quickack(r.get_ref());
+                    set_quickack(&r.get_ref().stream);
                 }
                 r.read_exact(&mut body[start..])?;
                 let _ = read_line_into(r, line_buf)?;
@@ -511,13 +570,13 @@ fn read_response_into_buf(
                 return Err(bad("response body too large"));
             }
             if r.buffer().len() < len {
-                set_quickack(r.get_ref());
+                set_quickack(&r.get_ref().stream);
             }
             body.resize(len, 0);
             r.read_exact(&mut body[..len])?;
         } else {
-            set_quickack(r.get_ref());
-            r.read_to_end(body)?;
+            set_quickack(&r.get_ref().stream);
+            read_unsized_body(r, body, MAX_BODY)?;
             conn_close = true;
             if collect_headers {
                 headers.insert("connection".into(), "close".into());
@@ -987,7 +1046,7 @@ impl WdaClient {
     /// failed protocol envelopes and a missing `value` are Err(reason).
     pub fn strict_get_value(&mut self, path: &str) -> std::result::Result<Value, String> {
         match self.exchange_borrowed("GET", path, None, &[], DEFAULT_TIMEOUT, None, false, |b| {
-            serde_json::from_slice::<Value>(b).map(Some).map_err(|e| e.to_string())
+            json::from_wda::<Value>(b).map(Some).map_err(|e| e.to_string())
         }) {
             Ok(Some((status, Some(v), _))) if (200..300).contains(&status) => {
                 crate::guard::success_value(&v).cloned()
@@ -1002,7 +1061,7 @@ impl WdaClient {
         // Raw status on purpose: the shared typed helper treats every status below 400
         // (redirects included) as success, but only an actual 2xx may authorize input.
         match self.exchange_borrowed("GET", "/wda/activeAppInfo", None, &[], 5.0, deadline, false, |b| {
-            serde_json::from_slice::<Value>(b).map(Some).map_err(|e| e.to_string())
+            json::from_wda::<Value>(b).map(Some).map_err(|e| e.to_string())
         }) {
             Ok(Some((status, Some(v), _))) if (200..300).contains(&status) => {
                 let r = crate::guard::foreground_from_envelope(&v);
@@ -1401,11 +1460,19 @@ impl WdaClient {
         self.pinned_addrs = Some(addrs);
     }
 
-    fn ensure_conn(&mut self, timeout: f64) -> std::io::Result<()> {
+    /// `limited`: `timeout` is what is left of a deadline and covers connecting and the
+    /// whole response.
+    fn ensure_conn(&mut self, timeout: f64, limited: bool) -> std::io::Result<()> {
+        let end = limited.then(|| Instant::now() + timeout_duration(timeout));
         if self.conn.is_none() {
             self.conn = take_pooled_conn(&self.host, self.port).or_else(|| Some(Conn::new(&self.host, self.port)));
         }
         let conn = self.conn.as_mut().unwrap();
+        // The peer may have closed it since the last request (a restarted runner). A POST
+        // sent into it would fail and, unlike a GET, never be retried.
+        if conn.is_connected() && !conn.alive() {
+            conn.close();
+        }
         if let Some(pinned) = self.pinned_addrs.as_ref() {
             // A (pooled) connection to an address outside the checked set is closed.
             if conn.is_connected() && !conn.peer_addr().is_some_and(|a| pinned.contains(&a)) {
@@ -1417,6 +1484,7 @@ impl WdaClient {
         } else if !conn.is_connected() {
             conn.connect(timeout)?;
         }
+        conn.limit_response(end);
         conn.set_timeout(timeout);
         Ok(())
     }
@@ -1456,7 +1524,7 @@ impl WdaClient {
             }
             let mut sent = false;
             let t_req = std::time::Instant::now();
-            let connection = self.ensure_conn(eff_timeout);
+            let connection = self.ensure_conn(eff_timeout, deadline.is_some());
             // The foreground lookup and connection setup can both finish after STOP.
             self.check_request_stop(method, path, body)?;
             let res: std::io::Result<(u16, Option<T>, Option<String>)> = (|| {
@@ -1485,7 +1553,7 @@ impl WdaClient {
             }
             match res {
                 Ok(r) => {
-                    self.stats.bytes_in += self.conn.as_ref().map_or(0, |c| c.body_buf.len() as u64);
+                    self.stats.bytes_in += self.conn.as_ref().map_or(0, |c| c.last_body_len as u64);
                     return Ok(Some(r));
                 }
                 Err(e) if e.to_string() == "__deadline__" => return Ok(None),
@@ -1538,7 +1606,7 @@ impl WdaClient {
             }
             let mut sent = false;
             let t_req = std::time::Instant::now();
-            let connection = self.ensure_conn(eff_timeout);
+            let connection = self.ensure_conn(eff_timeout, deadline.is_some());
             self.check_request_stop(method, path, body)?;
             let res: std::io::Result<(HttpResponse, Option<T>)> = (|| {
                 connection?;
@@ -1613,7 +1681,7 @@ impl WdaClient {
         let body = data.map(|d| serde_json::to_vec(d).unwrap_or_default());
         let headers: &[(&str, &str)] = if data.is_some() { &[("Content-Type", "application/json")] } else { &[] };
         match self.exchange_borrowed(method, path, body.as_deref(), headers, timeout, deadline, true, |b| {
-            serde_json::from_slice::<Value>(b).map(Some).map_err(|e| e.to_string())
+            json::from_wda::<Value>(b).map(Some).map_err(|e| e.to_string())
         }) {
             Ok(None) => json::deadline_value(),
             Ok(Some((status, parsed, err_body))) => {
@@ -3126,40 +3194,6 @@ impl WdaClient {
         Ok(r)
     }
 
-    /// L774-788. Poll for an element and click it; returns its id or None on timeout.
-    pub fn wait_click(
-        &mut self,
-        predicate: Option<&str>,
-        class_chain: Option<&str>,
-        timeout: f64,
-        poll: f64,
-        post_wait: f64,
-    ) -> Option<String> {
-        let deadline = clock::wall() + timeout;
-        let chain = class_chain.filter(|c| !c.is_empty());
-        let using = if chain.is_some() { "class chain" } else { "predicate string" };
-        let val = match chain {
-            Some(c) => j!(c),
-            None => predicate.map(|p| j!(p)).unwrap_or(Value::Null),
-        };
-        while clock::wall() < deadline {
-            let path = self.spath("/element");
-            let res = self.post(&path, &j!({"using": using, "value": val}));
-            let eid = json::get(json::get(&res, "value"), "ELEMENT");
-            if json::truthy(eid) {
-                let eid = json::py_str(eid);
-                let path = self.spath(&format!("/element/{eid}/click"));
-                self.post(&path, &j!({}));
-                if post_wait != 0.0 {
-                    clock::sleep(post_wait);
-                }
-                return Some(eid);
-            }
-            clock::sleep(poll);
-        }
-        None
-    }
-
     /// L790-808. Strict `GET /wda/locked`: Ok(true) only on explicit `true`,
     /// Ok(false) only on explicit `false`; a redacted RuntimeError after bounded
     /// retries on transport/HTTP errors or malformed values.
@@ -3681,6 +3715,17 @@ impl WdaClient {
 mod transport_tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn a_body_without_a_length_is_read_up_to_the_cap() {
+        let mut body = Vec::new();
+        read_unsized_body(&mut &b"12345"[..], &mut body, 5).unwrap();
+        assert_eq!(body, b"12345");
+        body.clear();
+        let err = read_unsized_body(&mut std::io::repeat(b'a'), &mut body, 5).unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
+        assert_eq!(body.len(), 6);
+    }
 
     #[test]
     fn conn_handles_100_continue_chunked_and_large_vectored_body() {

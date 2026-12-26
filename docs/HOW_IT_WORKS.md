@@ -4,7 +4,7 @@ Stock WebDriverAgent (WDA) is built for test suites. Those care about correctnes
 
 ## 1. One process, one connection, cached session startup
 
-`turbotap flow` runs every step in one process over a single keep-alive HTTP/1.1 connection to WDA (a raw `TcpStream` with `TCP_NODELAY`, reopened only after an error). `turbotap` is one native Rust binary, so there is no interpreter or import cost before the first request.
+`turbotap flow` runs every step in one process over a single keep-alive HTTP/1.1 connection to WDA (a raw `TcpStream` with `TCP_NODELAY`, reopened after an error or when WDA closed it). `turbotap` is one native Rust binary, so there is no interpreter or import cost before the first request.
 
 - `/status` takes 5.8 ms over a kept-alive connection and 14.6 ms when each call opens a new `urllib` socket. `/screenshot` takes 123 ms against 150 ms.
 - **Native startup & session cache (`~/.cache/turbotap/session-*.json`).** The v0.x Python CLI needed lazy imports to bring `--help` down to 57 ms; the Rust binary runs `turbotap --help` in about 1 ms (median 1.05 ms over 200 runs on a Linux laptop, offline microbenchmark). UI-only flows (`open:APP ui`) never load `libtesseract`, and OCR flows start initialising their engines while the first frame is in flight. Each CLI invocation also caches `settings_applied` (30-minute TTL, keyed by device URL and `sessionId`) and `screen_pt` on disk (`ensure_session` 88 -> 14 ms; first `pt_size` 172 -> 0 ms, self-healing on aspect-ratio drift).

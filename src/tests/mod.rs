@@ -22,6 +22,7 @@ mod test_run_redaction;
 mod test_secret_target;
 mod test_stop_midflow;
 mod test_timings;
+mod test_transport_and_geometry;
 mod test_ui_parsing;
 mod test_vision_ocr;
 mod test_wda_client;

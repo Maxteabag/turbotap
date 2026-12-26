@@ -5,9 +5,56 @@
 //! - HTTP >= 400: `{"error": <status int>, "body": "<first 400 chars>"}`
 //! - transport failure: `{"error": "<message>"}`
 //! - deadline: `{"error": "deadline exceeded", "deadline_exceeded": true}`
+use serde::de::Deserialize;
 use serde_json::{Map, Value};
 
 pub static NULL: Value = Value::Null;
+
+/// Bracket nesting accepted in a WDA answer. Every tree level is an object in a
+/// `children` array, so the 150 levels of `snapshotMaxDepth` need a little over 300.
+const MAX_NESTING: usize = 512;
+
+/// Parse a WDA answer. serde_json stops at 127 nested brackets, about 63 tree levels;
+/// deeper answers are parsed again without that limit when they stay within
+/// [`MAX_NESTING`], so a corrupt answer cannot exhaust the stack.
+pub fn from_wda<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> serde_json::Result<T> {
+    let first = serde_json::from_slice(bytes);
+    if first.as_ref().is_err_and(serde_json::Error::is_syntax) && (128..=MAX_NESTING).contains(&nesting(bytes)) {
+        let mut de = serde_json::Deserializer::from_slice(bytes);
+        de.disable_recursion_limit();
+        let v = T::deserialize(&mut de)?;
+        de.end()?;
+        return Ok(v);
+    }
+    first
+}
+
+/// The deepest bracket nesting of a JSON text, brackets inside strings left out.
+fn nesting(bytes: &[u8]) -> usize {
+    let (mut depth, mut deepest) = (0usize, 0usize);
+    let (mut in_string, mut escaped) = (false, false);
+    for &b in bytes {
+        if in_string {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
+}
 
 /// `d.get(key)` for any value (non-objects and missing keys give `Null`).
 pub fn get<'a>(v: &'a Value, key: &str) -> &'a Value {
@@ -431,6 +478,18 @@ mod tests {
         assert_eq!(py_repr_str("abc"), "'abc'");
         assert_eq!(py_float(1.0), "1.0");
         assert_eq!(py_float(0.65), "0.65");
+    }
+
+    #[test]
+    fn nested_answers_parse_up_to_the_cap() {
+        let nested = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n)).into_bytes();
+        for ok in [1, 127, 128, MAX_NESTING] {
+            assert!(from_wda::<Value>(&nested(ok)).is_ok(), "{ok}");
+        }
+        assert!(from_wda::<Value>(&nested(MAX_NESTING + 1)).is_err());
+        // Broken JSON stays an error on both paths.
+        assert!(from_wda::<Value>(&[nested(200), b"]".to_vec()].concat()).is_err());
+        assert_eq!(nesting(br#"{"a\"[[[": ["]", {"b": "\\"}]}"#), 3);
     }
 
     #[test]

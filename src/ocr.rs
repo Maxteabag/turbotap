@@ -391,10 +391,18 @@ pub fn tess_model_key() -> String {
     }
 }
 
+/// Seconds one `tesseract` process may take for a strip (normally well under one).
+const TESSERACT_TIMEOUT: f64 = 60.0;
+
 /// TSV from the `tesseract` binary for an 8-bit grayscale image (Python
 /// `tesseract_tsv` without an engine: BMP on stdin).
 pub fn tesseract_tsv_binary(raw: &[u8], w: u32, h: u32, psm: i32, sauvola: bool) -> Result<String> {
-    use std::io::{Read, Write};
+    tesseract_tsv_binary_within(raw, w, h, psm, sauvola, TESSERACT_TIMEOUT)
+}
+
+/// [`tesseract_tsv_binary`] that kills the process and fails after `timeout` seconds.
+pub(crate) fn tesseract_tsv_binary_within(raw: &[u8], w: u32, h: u32, psm: i32, sauvola: bool, timeout: f64) -> Result<String> {
+    use std::io::Write;
     use std::process::{Command, Stdio};
     let n = (w as usize) * (h as usize);
     let img = GrayImage::from_raw(w, h, raw.get(..n).ok_or_else(|| Error::value("OCR buffer smaller than its size"))?.to_vec());
@@ -415,26 +423,32 @@ pub fn tesseract_tsv_binary(raw: &[u8], w: u32, h: u32, psm: i32, sauvola: bool)
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| Error::Os(format!("{e}: 'tesseract'")))?;
-    let mut stdin = child.stdin.take();
-    let mut stdout = child.stdout.take();
-    let out = std::thread::scope(|s| {
-        let writer = s.spawn(move || {
-            if let Some(mut i) = stdin.take() {
-                let _ = i.write_all(&bmp);
-            }
+    let deadline = clock::real_now() + timeout;
+    let timed_out = || Error::timeout(format!("tesseract timed out after {timeout:.0} s"));
+    // Not joined: the write ends when the process does.
+    if let Some(mut stdin) = child.stdin.take() {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&bmp);
         });
-        let mut buf = Vec::new();
-        if let Some(o) = stdout.as_mut() {
-            let _ = o.read_to_end(&mut buf);
+    }
+    let reader = crate::config::read_pipe(child.stdout.take());
+    // Its output ends when the process does, so waiting for that costs no polling.
+    let out = crate::config::pipe_bytes(&reader, deadline);
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None if clock::real_now() < deadline => clock::real_sleep(0.001),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(timed_out());
+            }
         }
-        let _ = writer.join();
-        buf
-    });
-    let status = child.wait()?;
+    };
     if !status.success() {
         return Err(Error::Subprocess { cmd: "tesseract".into(), code: status.code().unwrap_or(1) });
     }
-    Ok(String::from_utf8_lossy(&out).into_owned())
+    Ok(String::from_utf8_lossy(&out.ok_or_else(timed_out)?).into_owned())
 }
 
 /// One OCR line as raw strip-pixel word boxes `(text, x0, y0, x1, y1)`.
@@ -989,6 +1003,8 @@ pub struct ScreenReader {
     pub last_lines: Option<Vec<Line>>,
     pub pt: Option<(i64, i64)>,
     pub pt_from_cache: bool,
+    /// Shape (w/h) of a full image that did not fit a freshly read size, and when.
+    odd_shape: Option<(f64, f64)>,
     /// Device downscale factor sent to fastScreenshot (scale/3, auto-corrected).
     pub dev: f64,
     pub shot_validator: Option<ShotValidator>,
@@ -1029,6 +1045,7 @@ impl ScreenReader {
             last_lines: None,
             pt: None,
             pt_from_cache: false,
+            odd_shape: None,
             dev: scale / 3.0, // typical 3x iOS Retina; auto-corrected after 1st grab
             shot_validator: None,
             shot_decoded: None,
@@ -1045,6 +1062,27 @@ impl ScreenReader {
             let _ = r.start_warm_ocr();
         }
         r
+    }
+
+    /// True when an image's shape (w/h) says the known screen size must be read again:
+    /// it came from the session cache, or the phone turned since it was read. An image
+    /// that keeps its odd shape asks at most once a second. Rounding makes the shape of
+    /// a thin band unreliable, so only full images are checked against a fresh size.
+    fn size_outdated(&mut self, got: f64, expected: f64, full: bool) -> bool {
+        let fits = (got - expected).abs() <= 0.03;
+        if self.pt_from_cache || !full {
+            return self.pt_from_cache && !fits;
+        }
+        if fits {
+            self.odd_shape = None;
+            return false;
+        }
+        let now = clock::now();
+        if self.odd_shape.is_some_and(|(shape, at)| (shape - got).abs() <= 0.03 && now - at < 1.0) {
+            return false;
+        }
+        self.odd_shape = Some((got, now));
+        true
     }
 
     /// Default reader (scale 1.5, psm 11, warm engines).
@@ -1522,14 +1560,20 @@ impl Reader for ScreenReader {
             Some(v @ Value::Object(_)) => v.clone(),
             _ => j!({}),
         };
-        let (w, h) = (int_or(json::get(&v, "width"), 430), int_or(json::get(&v, "height"), 932));
+        let (w, h) = (int_or(json::get(&v, "width"), 0), int_or(json::get(&v, "height"), 0));
+        if w <= 0 || h <= 0 {
+            // Every coordinate is scaled by this size: a guess would tap the wrong place.
+            let why = match res.get("error") {
+                Some(e) if json::truthy(e) => json::py_str(e),
+                _ => "no width and height in the answer".into(),
+            };
+            return Err(Error::runtime(format!("could not read the screen size from WDA ({why})")));
+        }
         self.pt = Some((w, h));
         self.pt_from_cache = false;
-        if json::truthy(json::get(&v, "width")) && json::truthy(json::get(&v, "height")) {
-            let mut m = serde_json::Map::new();
-            m.insert("screen_pt".into(), j!([w, h]));
-            c.save_session_cache(m);
-        }
+        let mut m = serde_json::Map::new();
+        m.insert("screen_pt".into(), j!([w, h]));
+        c.save_session_cache(m);
         Ok((w, h))
     }
 
@@ -1689,7 +1733,7 @@ impl Reader for ScreenReader {
                     if decoded.w > 0 && decoded.h > 0 {
                         let got_ratio = decoded.w as f64 / decoded.h as f64;
                         let exp_ratio = out.0 as f64 / out.1 as f64;
-                        if self.pt_from_cache && (got_ratio - exp_ratio).abs() > 0.03 {
+                        if self.size_outdated(got_ratio, exp_ratio, full) {
                             c.invalidate_session_cache(Some("screen_pt"));
                             (w, h) = get_pt!(true);
                             (y1_eff, out) = size_for(w, h, self.scale);
@@ -1723,10 +1767,10 @@ impl Reader for ScreenReader {
                         .decode(b64.as_bytes())
                         .map_err(|e| Error::value(format!("Invalid base64-encoded string: {e}")))?;
                     let full_img = GrayImage::decode(&bytes)?;
-                    if self.pt_from_cache && full_img.w > 0 && full_img.h > 0 {
+                    if full_img.w > 0 && full_img.h > 0 {
                         let got_ratio = full_img.w as f64 / full_img.h as f64;
                         let exp_ratio = w as f64 / h as f64;
-                        if (got_ratio - exp_ratio).abs() > 0.03 {
+                        if self.size_outdated(got_ratio, exp_ratio, true) {
                             c.invalidate_session_cache(Some("screen_pt"));
                             (w, h) = get_pt!(true);
                             (y1_eff, out) = size_for(w, h, self.scale);
