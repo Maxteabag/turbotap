@@ -9,6 +9,8 @@ Use `turbotap` to operate any app on a real iPhone over Wi-Fi without AirPlay sc
 
 ## 0. A Longer Task, Start to Finish (posting, installing, filling a form)
 
+For read-only checks, use a build containing b4791c1 or a later revision with the same fix. Run preflight with --no-daemon so a stale daemon cannot handle the check. Older binaries also report version 1.6.7 and may start a runner when preflight cannot reach the phone. Treat a runner restart as a separate action.
+
 1. **Ready, bounded, one recovery.** `turbotap --device N preflight --require-ready` checks the lock state, front app, screen size and one small capture, and exits 1 with `not_ready` reasons. Do the one recovery it names (`turbotap unlock` once using your configured `passcode_cmd`, or `turbotap deploy` once for an empty capture or no answer), run preflight once more, and stop with its reason if it is still not ready. Never loop on empty screenshots.
 2. **Open the app, then inspect it.** Pair `open:BUNDLE` with `ui` in one flow. `ui` returns the labels, accessibility roles, coordinates and disabled state actually reported by iOS. Use `read` in its place when the visible text also matters. If an alert is active, read its title and offered buttons before choosing a response.
 3. **Media: what is already there first, then only the allowed path.** Check the app's picker or Photos for the exact item (name, duration or date) and use it if it is there. Transfer only when it is not, and only over a path the task allows; never invent a new channel.
